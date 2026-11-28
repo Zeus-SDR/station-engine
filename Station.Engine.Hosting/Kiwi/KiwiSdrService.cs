@@ -75,7 +75,22 @@ public sealed class KiwiSdrService : BackgroundService,
     // connected to clock the shared RX audio-mix bus (DspPipelineService.Tick
     // drains the Kiwi bus alongside RX1..n). Tracks the radio link so the slice
     // waits for the radio instead of auto-connecting on a headless/idle server.
+    // "A radio is up" has two sources: the engine's own HPSDR connection, and a
+    // product process operating the radio through the external receiver port
+    // (the engine then has no radio of its own, issue 3809). _radioConnected is
+    // always _hpsdrConnected || _externalReceiverActive; SetRadioSources keeps
+    // the three in step and acts only when the combined value flips.
     private bool _radioConnected;            // guarded by _sync
+    private bool _hpsdrConnected;            // guarded by _sync
+    private bool _externalReceiverActive;    // guarded by _sync
+    // Counts HPSDR connect/disconnect events, so the startup seed can tell an
+    // event that landed after its radio read from a stale read.
+    private long _hpsdrEvents;               // guarded by _sync
+    // The optional external receiver port, set for the service lifetime. Its
+    // IsActive is a lock-free read, so it is read under _sync: every
+    // re-evaluation records the port's current state, never an older one a
+    // racing handler read first.
+    private ExternalReceiverPort? _externalReceiver;   // guarded by _sync
 
     // Projected Kiwi receiver tuning/state.
     private bool _enabled;
@@ -299,11 +314,21 @@ public sealed class KiwiSdrService : BackgroundService,
     // enable / radio-up gating, route a synthetic status event, and observe the
     // attempt counter + busy flag the schedule sets.
     internal void SetEnabledForTest(bool v) { lock (_sync) _enabled = v; }
-    internal void SetRadioConnectedForTest(bool v) { lock (_sync) _radioConnected = v; }
+    internal void SetRadioConnectedForTest(bool v)
+    {
+        lock (_sync) { _hpsdrConnected = v; _radioConnected = v || _externalReceiverActive; }
+    }
     internal void OnClientStatusForTest(string status, string? detail, long? session = null) => OnClientStatus(status, detail, session);
     internal long BeginClientSessionForTest() { lock (_sync) return ++_clientSession; }
+    internal void OnRadioConnectedForTest() => OnRadioConnected();
     internal void OnRadioDisconnectedForTest() => OnRadioDisconnected();
     internal int ReconnectAttemptForTest => Volatile.Read(ref _reconnectAttempt);
+    // Completes once ExecuteAsync has subscribed, seeded the radio state and
+    // made its first start decision. BackgroundService.StartAsync can return
+    // before ExecuteAsync runs (it does on .NET 10), so a test that acts right
+    // after StartAsync would race the service's own startup.
+    private readonly TaskCompletionSource _startupCompleted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task StartupCompletedForTest => _startupCompleted.Task;
     internal bool ReconnectBusyForTest => Volatile.Read(ref _reconnectBusy) == 1;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -321,39 +346,71 @@ public sealed class KiwiSdrService : BackgroundService,
         // external receiver source — is already built, avoiding a DI cycle. P1 and P2
         // connects both mean "a radio is up"; either disconnect means it's down.
         var radio = _services?.GetService(typeof(RadioService)) as RadioService;
+        // A product-operated radio (external receiver port attached with a
+        // context) is also "a radio is up". Optional: hosts that do not register
+        // the port keep the HPSDR-only behaviour. Resolved only alongside
+        // RadioService, which the port itself depends on.
+        var externalReceiver = radio is null
+            ? null
+            : _services?.GetService(typeof(ExternalReceiverPort)) as ExternalReceiverPort;
         Action<Zeus.Protocol1.IProtocol1Client> onP1Connect = _ => OnRadioConnected();
         Action<Zeus.Protocol2.Protocol2Client> onP2Connect = _ => OnRadioConnected();
         Action onDisconnect = OnRadioDisconnected;
+        // ContextChanged also fires on every VFO / mode / TX change of an attached
+        // source; SetRadioSources does nothing unless the combined state flips.
+        Action onExternalContext = () => SetRadioSources(hpsdrConnected: null);
         // Mirror the global RX squelch config so the Kiwi audio gate (ApplySquelchGate)
         // honours the same SQL control as the hardware RXs.
         Action<StateDto> onState = s => ApplySquelchConfig(s.Squelch);
         if (radio is not null)
         {
-            IsTransmitActive = radio.IsTxActive;
+            // A product-operated radio keys without the engine's own MOX/TUN,
+            // so its reported transmit state also counts for mute-during-TX.
+            IsTransmitActive = externalReceiver is null
+                ? radio.IsTxActive
+                : () => radio.IsTxActive()
+                    || (externalReceiver.TryGetContext(0, out var context) && context.Transmitting);
             radio.Connected += onP1Connect;
             radio.P2Connected += onP2Connect;
             radio.Disconnected += onDisconnect;
             radio.P2Disconnected += onDisconnect;
             radio.StateChanged += onState;
+            long hpsdrEventsBeforeRead;
+            lock (_sync)
+            {
+                _externalReceiver = externalReceiver;
+                hpsdrEventsBeforeRead = _hpsdrEvents;
+            }
+            if (externalReceiver is not null) externalReceiver.ContextChanged += onExternalContext;
             // Read the radio's state BEFORE taking _sync: RadioService.Snapshot()
             // calls back into GetReceiver() under ITS lock, so touching the radio
             // while holding _sync is a lock-order inversion (ABBA deadlock,
             // wedged the linux-x64 CI leg for a day and can wedge engine start).
             bool radioConnected = radio.IsConnected;
             var squelch = radio.Snapshot().Squelch;
-            lock (_sync) { _radioConnected = radioConnected; }
+            lock (_sync)
+            {
+                // A connect/disconnect event after the read above already
+                // recorded a newer HPSDR state; the read must not overwrite it.
+                if (_hpsdrEvents == hpsdrEventsBeforeRead) _hpsdrConnected = radioConnected;
+                // Lock-free read under _sync: current, so a ContextChanged that
+                // landed since subscribing is never overwritten by a stale value.
+                _externalReceiverActive = externalReceiver?.IsActive == true;
+                _radioConnected = _hpsdrConnected || _externalReceiverActive;
+            }
             ApplySquelchConfig(squelch);
         }
         else
         {
             // No radio service in this host (some unit/integration setups): keep
             // legacy standalone behaviour so the Kiwi can still be exercised.
-            lock (_sync) { _radioConnected = true; }
+            lock (_sync) { _hpsdrConnected = true; _radioConnected = true; }
         }
 
         // Connect now only if a radio is already up; otherwise sit in "waiting for
         // radio" until OnRadioConnected fires.
         await MaybeStartAsync(stoppingToken).ConfigureAwait(false);
+        _startupCompleted.TrySetResult();
 
         // Idle until shutdown; all work is event-driven off the client callbacks.
         try { await Task.Delay(Timeout.Infinite, stoppingToken).ConfigureAwait(false); }
@@ -373,8 +430,14 @@ public sealed class KiwiSdrService : BackgroundService,
             radio.Disconnected -= onDisconnect;
             radio.P2Disconnected -= onDisconnect;
             radio.StateChanged -= onState;
+            if (externalReceiver is not null) externalReceiver.ContextChanged -= onExternalContext;
+            lock (_sync) _externalReceiver = null;
         }
-        await StopClientAsync().ConfigureAwait(false);
+        // Serialised with any in-flight start so a client it opens cannot
+        // outlive the service. Starts from radio edges observe the stop token.
+        await _lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try { await StopClientAsync().ConfigureAwait(false); }
+        finally { _lifecycleGate.Release(); }
     }
 
     // Start (or restart) the remote KiwiSDR connection iff the slice is enabled,
@@ -389,18 +452,34 @@ public sealed class KiwiSdrService : BackgroundService,
         bool go, waiting;
         lock (_sync)
         {
-            go = _enabled && !string.IsNullOrWhiteSpace(url) && _radioConnected && _client is null;
+            go = _enabled && !string.IsNullOrWhiteSpace(url) && _radioConnected && !HasLiveClientLocked();
             waiting = _enabled && !_radioConnected && _client is null;
             if (waiting) { _status = "waiting"; _statusDetail = "waiting for radio"; }
         }
         if (!go) { if (waiting) RaiseChanged(); return; }
 
-        await _lifecycleGate.WaitAsync(ct).ConfigureAwait(false);
+        try { await _lifecycleGate.WaitAsync(ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return; }   // host shutting down
         try
         {
             // Re-check under the gate — state may have changed while awaiting.
-            lock (_sync) { go = _enabled && _radioConnected && _client is null; }
+            bool replaceDropped;
+            lock (_sync)
+            {
+                go = _enabled && _radioConnected && !HasLiveClientLocked();
+                replaceDropped = go && _client is not null;
+            }
             if (!go) return;
+            if (replaceDropped)
+            {
+                // A radio bounce cancelled this dropped client's reconnect loop
+                // (the down edge bumps the generation) while its stop found the
+                // radio back and did nothing. Replace it here; invalidate any
+                // reconnect still pending so it cannot replace this one.
+                Interlocked.Increment(ref _reconnectGen);
+                Interlocked.Exchange(ref _reconnectAttempt, 0);
+                await StopClientAsync().ConfigureAwait(false);
+            }
             try { await StartClientAsync(url!, password, ct).ConfigureAwait(false); }
             catch (Exception ex)
             {
@@ -412,26 +491,46 @@ public sealed class KiwiSdrService : BackgroundService,
         RaiseChanged();
     }
 
-    // Radio came up: connect the slice if the operator has it enabled.
-    private void OnRadioConnected()
-    {
-        lock (_sync) { if (_radioConnected) return; _radioConnected = true; }
-        _log.LogInformation("kiwi.radio connected -> starting slice if enabled");
-        // Fire-and-forget so the radio connect path is never blocked; errors are
-        // logged inside MaybeStartAsync.
-        _ = MaybeStartAsync(CancellationToken.None);
-    }
+    // A client counts as live until its socket drops; a dropped client waits
+    // for its reconnect loop and is not a reason to skip a start.
+    private bool HasLiveClientLocked() =>
+        _client is not null && _droppedClientSession != _clientSession;
 
-    // Radio went down: tear the slice's remote connection down so it stops
-    // feeding a now-unclocked mix bus, and park it back at "waiting for radio".
-    private void OnRadioDisconnected()
+    // The engine's own HPSDR radio came up or went down.
+    private void OnRadioConnected() => SetRadioSources(hpsdrConnected: true);
+    private void OnRadioDisconnected() => SetRadioSources(hpsdrConnected: false);
+
+    // Record the HPSDR state (null leaves it unchanged), re-read the external
+    // receiver port, and act only when "a radio is up" flips. Cheap and
+    // idempotent: the port raises its change event on every context update,
+    // and an HPSDR disconnect while an external receiver is active (or the
+    // reverse) must leave a running slice alone.
+    private void SetRadioSources(bool? hpsdrConnected)
     {
-        bool wasConnected;
-        lock (_sync) { wasConnected = _radioConnected; _radioConnected = false; }
-        if (!wasConnected) return;
+        bool wasUp, isUp;
+        lock (_sync)
+        {
+            wasUp = _radioConnected;
+            if (hpsdrConnected.HasValue) { _hpsdrConnected = hpsdrConnected.Value; _hpsdrEvents++; }
+            if (_externalReceiver is { } port) _externalReceiverActive = port.IsActive;
+            isUp = _hpsdrConnected || _externalReceiverActive;
+            _radioConnected = isUp;
+        }
+        if (isUp == wasUp) return;
+        if (isUp)
+        {
+            // Radio came up: connect the slice if the operator has it enabled.
+            _log.LogInformation("kiwi.radio connected -> starting slice if enabled");
+            // Fire-and-forget so the radio connect path is never blocked; errors are
+            // logged inside MaybeStartAsync. Host shutdown cancels a queued start.
+            _ = MaybeStartAsync(_serviceStopToken);
+            return;
+        }
+        // Radio went down: tear the slice's remote connection down so it stops
+        // feeding a now-unclocked mix bus, and park it back at "waiting for radio".
         _log.LogInformation("kiwi.radio disconnected -> stopping slice");
         // Radio went down -> any pending reconnect should NOT fire (no mix-bus
-        // clock to feed). Invalidate it; the next OnRadioConnected will reseed.
+        // clock to feed). Invalidate it; the next radio-up edge will reseed.
         Interlocked.Increment(ref _reconnectGen);
         Interlocked.Exchange(ref _reconnectAttempt, 0);
         _ = StopOnRadioDownAsync();
@@ -442,6 +541,11 @@ public sealed class KiwiSdrService : BackgroundService,
         await _lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            // A radio came back while this stop waited for the gate (a source
+            // bouncing down then up). The up edge's start may already have found
+            // a client live and done nothing, so stopping now would strand the
+            // slice at "waiting for radio" with a radio up.
+            lock (_sync) { if (_radioConnected) return; }
             await StopClientAsync().ConfigureAwait(false);
             lock (_sync)
             {
@@ -724,8 +828,32 @@ public sealed class KiwiSdrService : BackgroundService,
     // -------------------------------------------------------------------------
     // Client lifecycle + frame production.
     // -------------------------------------------------------------------------
+    // Test seam: stands in for opening the remote connection, so the radio-up
+    // gating that decides WHEN the slice starts is testable without sockets.
+    // Like the real path, an (unopened) client takes the _client slot with the
+    // "connecting" status before the hook runs. The hook returns true to keep
+    // it as the live client, false to leave no client behind. Production
+    // callers leave this null.
+    internal Func<string, CancellationToken, Task<bool>>? StartClientForTest;
+
     private async Task StartClientAsync(string url, string? password, CancellationToken ct)
     {
+        if (StartClientForTest is { } startHook)
+        {
+            var standIn = new KiwiSdrClient(url, 0, false, null, "ZeusSDR", _loggerFactory.CreateLogger<KiwiSdrClient>());
+            lock (_sync) { ++_clientSession; _client = standIn; _status = "connecting"; _statusDetail = url; }
+            bool keep = false;
+            try { keep = await startHook(url, ct).ConfigureAwait(false); }
+            finally
+            {
+                if (!keep)
+                {
+                    lock (_sync) { if (ReferenceEquals(_client, standIn)) _client = null; }
+                    await standIn.DisposeAsync().ConfigureAwait(false);
+                }
+            }
+            return;
+        }
         if (!TryParseEndpoint(url, out var host, out var port, out var secure))
         {
             lock (_sync) { _status = "error"; _statusDetail = "invalid URL"; }
@@ -1165,7 +1293,15 @@ public sealed class KiwiSdrService : BackgroundService,
     internal void ApplySquelchGate(float[] samples)
     {
         bool enabled, adaptive; int level;
-        lock (_sync) { enabled = _sqlEnabled; adaptive = _sqlAdaptive; level = _sqlLevel; }
+        lock (_sync)
+        {
+            // While a product-operated radio is the only radio up, the on-screen
+            // squelch belongs to that radio and the engine's saved squelch is
+            // out of the operator's reach, so it must not gate the Kiwi. An
+            // HPSDR radio brings the engine squelch back.
+            enabled = _sqlEnabled && !(_externalReceiverActive && !_hpsdrConnected);
+            adaptive = _sqlAdaptive; level = _sqlLevel;
+        }
         if (!enabled)
         {
             // Off: pass through and reset the gate so a later enable doesn't open

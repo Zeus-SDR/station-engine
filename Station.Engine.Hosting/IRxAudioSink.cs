@@ -20,6 +20,10 @@ namespace Zeus.Server;
 /// </summary>
 public interface IRxAudioSink
 {
+    // The P2 radio jack can already hear the FPGA keyer. Other destinations
+    // need the complete host monitor, including the local paddle.
+    bool UsesP2SpeakerMix => false;
+
     void Publish(in AudioFrame frame);
 
     /// <summary>

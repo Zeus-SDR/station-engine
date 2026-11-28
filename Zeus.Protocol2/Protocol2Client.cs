@@ -4601,6 +4601,18 @@ public sealed partial class Protocol2Client : IDisposable, IAsyncDisposable
         SendCommandPacket(p, 1026);
     }
 
+    // One snapshot of the applied config keeps an audio block from seeing
+    // the arm bit of one write together with the level of another.
+    private enum KeyerMonitor { Off, Manual, BreakIn }
+    private volatile KeyerMonitor _keyerMonitor;
+
+    internal bool HardwareCwSidetoneActive(bool needsBreakInOrPtt) => _keyerMonitor switch
+    {
+        KeyerMonitor.BreakIn => true,
+        KeyerMonitor.Manual => !needsBreakInOrPtt || _moxOn || _tuneActive,
+        _ => false,
+    };
+
     /// <summary>
     /// Configure the radio's <b>internal (FPGA) CW keyer</b> — issue #1032.
     /// On Protocol 2 the host does not key CW: setting this (in CW mode) arms
@@ -4626,6 +4638,8 @@ public sealed partial class Protocol2Client : IDisposable, IAsyncDisposable
         Volatile.Write(ref _cwStrictSpacing, cw.StrictSpacing);
         Volatile.Write(ref _cwRfDelayMs, cw.RfDelayMs ?? -1);
         if (_rxTask is not null) SendCmdTx();
+        _keyerMonitor = !cw.Active || cw.SidetoneLevel == 0 ? KeyerMonitor.Off
+            : cw.BreakIn ? KeyerMonitor.BreakIn : KeyerMonitor.Manual;
     }
 
     /// <summary>

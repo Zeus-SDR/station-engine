@@ -42,6 +42,17 @@ public partial class DspPipelineService
     }
 
     private readonly ExternalReceiverPort? _externalReceiverPort;
+
+    /// <summary>
+    /// True while a product-operated radio's receiver owns receiver 0's capture
+    /// taps: <see cref="PublishExternalReceiverAudio"/> feeds them from the
+    /// port's receive thread. A tick block then holds only engine-side audio
+    /// (the Kiwi, sidetone, local playback) and goes to the operator's output
+    /// alone; publishing it to the same receiver-0 taps would splice it into
+    /// that radio's capture. The port refuses a source whenever the engine owns
+    /// a radio, so this is always false on an HPSDR station.
+    /// </summary>
+    private bool ExternalReceiverOwnsReceiverZeroTaps => _externalReceiverPort?.IsActive == true;
     private readonly object _externalReceiverAudioGate = new();
     private readonly float[] _externalReceiverAudioBuf =
         new float[ExternalReceiverPort.MaxSamplesPerBlock];

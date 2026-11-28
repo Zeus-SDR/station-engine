@@ -155,14 +155,13 @@ public sealed class PreferredRadioStore : IDisposable
         lock (_sync)
         {
             var existing = _entries.FindAll().FirstOrDefault();
-            if (existing is not null)
-            {
-                existing.OverrideDetection = enabled;
-                existing.UpdatedUtc = DateTime.UtcNow;
-                _entries.Update(existing);
-                Changed?.Invoke();
-            }
+            if (existing is null) return;
+            existing.OverrideDetection = enabled;
+            existing.UpdatedUtc = DateTime.UtcNow;
+            _entries.Update(existing);
         }
+        // Radio subscribers take the connection lock before reading preferences.
+        Changed?.Invoke();
     }
 
     /// <summary>

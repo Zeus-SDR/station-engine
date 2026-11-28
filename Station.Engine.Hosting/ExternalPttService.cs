@@ -389,13 +389,13 @@ public sealed class ExternalPttService : IHostedService, IDisposable
     // gated to CW modes so an SSB mic-PTT press never injects a 600 Hz tone.
     // Key-up is not: leaving CW while the monitor is keyed (CW→USB with the
     // hardware key still down, or a falling edge that arrives after the mode
-    // change) must still release the host tone. Shared by the P1
-    // CwKeyDownChanged (C0[2]) path and the P2 hi-priority sidetone bit.
-    private void DriveSidetone(bool down)
+    // change) must still release the host tone.
+    private void DriveSidetone(bool down, bool p2HardwareKey = false)
     {
         if (_sidetone is null) return;
         if (down && !IsCwMode(_radio.CurrentMode)) return;
-        if (down) _sidetone.Down();
+        if (p2HardwareKey) _sidetone.SetHardwareKey(down);
+        else if (down) _sidetone.Down();
         else _sidetone.Up();
     }
 
@@ -442,7 +442,7 @@ public sealed class ExternalPttService : IHostedService, IDisposable
         // disconnect mid-dah can't wedge the sidetone on. The emulator is
         // Reset on the next render so a mid-element disconnect decays
         // through the raised-cosine envelope instead of cutting.
-        _sidetone?.Up();
+        _sidetone?.SetHardwareKey(false);
         _sidetone?.ReleasePaddles(reset: true);
         _hangTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         ClearHardwareLevel();
@@ -476,7 +476,7 @@ public sealed class ExternalPttService : IHostedService, IDisposable
             if (_p2PrevSidetone)
             {
                 _p2PrevSidetone = false;
-                DriveSidetone(false);
+                DriveSidetone(false, p2HardwareKey: true);
             }
             if (IsCwMode(_radio.CurrentMode) && _sidetone is not null)
             {
@@ -506,7 +506,7 @@ public sealed class ExternalPttService : IHostedService, IDisposable
             if (sidetone != _p2PrevSidetone)
             {
                 _p2PrevSidetone = sidetone;
-                DriveSidetone(sidetone);
+                DriveSidetone(sidetone, p2HardwareKey: true);
             }
         }
 

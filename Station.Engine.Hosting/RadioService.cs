@@ -350,6 +350,7 @@ public sealed partial class RadioService : IDisposable
     // remains Unknown so RX can continue while TX is inhibited.
     private bool _p2Active;
     private Protocol2Client? _p2Client;
+    private volatile P2CodecSidetoneRoute _p2CodecSidetoneRoute;
     // Discovered board kind for the active P2 connection. Set by
     // MarkProtocol2Connected from the connect-API request byte (issue #171 —
     // Brick2 is Hermes-on-P2, not OrionMkII). Unknown stays unknown; Decision 4
@@ -640,7 +641,10 @@ public sealed partial class RadioService : IDisposable
         if (_hl2GpioStore is not null)
             _hl2GpioStore.Changed += PushHl2Gpio;
         if (_preferredRadioStore is not null)
+        {
             _preferredRadioStore.Changed += RecomputePaAndPush;
+            _preferredRadioStore.Changed += RefreshP2CodecSidetone;
+        }
         if (_transverterSettingsStore is not null)
             _transverterSettingsStore.Changed += OnTransverterSettingsChanged;
         if (_layoutStore is not null)
@@ -1421,6 +1425,30 @@ public sealed partial class RadioService : IDisposable
     {
         get { lock (_sync) return _p3Active; }
     }
+
+    internal bool P2KeyerMonitorsAtCodec
+    {
+        get
+        {
+            var client = Volatile.Read(ref _p2Client);
+            var route = _p2CodecSidetoneRoute;
+            return route != P2CodecSidetoneRoute.None
+                && client?.HardwareCwSidetoneActive(
+                    needsBreakInOrPtt: route == P2CodecSidetoneRoute.BreakInOrPtt) == true;
+        }
+    }
+
+    // Board overrides are stored in preferences. Resolve them off the audio
+    // thread so routing a paddle element only reads the last applied state.
+    private void RefreshP2CodecSidetone()
+    {
+        lock (_sync)
+            _p2CodecSidetoneRoute = ResolveP2CodecSidetone(_p2Client);
+    }
+
+    private P2CodecSidetoneRoute ResolveP2CodecSidetone(Protocol2Client? client) =>
+        client is null ? P2CodecSidetoneRoute.None : BoardCapabilitiesTable.P2CodecSidetoneFor(
+            ConnectedBoardKind, EffectiveOrionMkIIVariant, _connectedFirmware);
 
     /// <summary>Cheap MOX accessor (no Receivers projection, unlike Snapshot).
     /// Used on the per-AudioFrame path to skip feeding RX audio to the radio
@@ -8084,6 +8112,8 @@ public sealed partial class RadioService : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_preferredRadioStore is not null)
+            _preferredRadioStore.Changed -= RefreshP2CodecSidetone;
         _paStore.Changed -= RecomputePaAndPush;
         if (_bandPlan is not null)
             _bandPlan.PlanChanged -= OnBandPlanChangedForFm;
@@ -8554,13 +8584,14 @@ public sealed partial class RadioService : IDisposable
         {
             previous = _p2Client;
             _signalContextGeneration++;
-            _p2Client = client;
             _p2Active = true;
             _p2BoardKind = boardKind;
             _p3Active = false;
             _p3MaxReceivers = Zeus.Contracts.WireContract.MaxReceivers;
-            // Record the discovered firmware for the diagnostics snapshot.
             _connectedFirmware = firmware;
+            // The audio thread acquires the client before reading its codec route.
+            _p2CodecSidetoneRoute = ResolveP2CodecSidetone(client);
+            Volatile.Write(ref _p2Client, client);
             ResetPhysicalProtectionNoLock();
             _attOffsetDb = 0;
             _predictiveMagnitudeControlActive = false;
@@ -8641,6 +8672,7 @@ public sealed partial class RadioService : IDisposable
             previous = _p2Client;
             _signalContextGeneration++;
             _p2Client = null;
+            _p2CodecSidetoneRoute = P2CodecSidetoneRoute.None;
             _p2Active = false;
             _p2BoardKind = HpsdrBoardKind.Unknown;
             _connectedFirmware = null;
@@ -8697,6 +8729,7 @@ public sealed partial class RadioService : IDisposable
             previous = _p2Client;
             _signalContextGeneration++;
             _p2Client = null;
+            _p2CodecSidetoneRoute = P2CodecSidetoneRoute.None;
             _p2Active = false;
             _p2BoardKind = HpsdrBoardKind.Unknown;
             _p3Active = true;
