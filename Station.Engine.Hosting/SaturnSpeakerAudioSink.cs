@@ -202,6 +202,8 @@ internal sealed class SaturnSpeakerAudioSink : IRxAudioSink, IHostedService, IDi
         return Task.CompletedTask;
     }
 
+    public bool UsesP2SpeakerMix => true;
+
     public void Publish(in AudioFrame frame)
     {
         if (frame.Channels != 1 || frame.SampleRateHz != FrameRateHz) return;

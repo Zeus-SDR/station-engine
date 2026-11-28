@@ -12,6 +12,8 @@ using Zeus.Protocol1.Discovery;
 
 namespace Zeus.Server;
 
+internal enum P2CodecSidetoneRoute { None, Keyer, BreakInOrPtt }
+
 /// <summary>
 /// Dispatch from <see cref="HpsdrBoardKind"/> to the per-board static
 /// <see cref="BoardCapabilities"/> fingerprint. Mirrors
@@ -42,6 +44,24 @@ internal static class BoardCapabilitiesTable
 
     public static BoardCapabilities For(HpsdrBoardKind board) =>
         For(board, OrionMkIIVariant.G2);
+
+    // Metis and Hermes 10.9b1 send host audio directly. Allow only Hermes
+    // builds verified to route the keyer to I2S.
+    internal static P2CodecSidetoneRoute P2CodecSidetoneFor(
+        HpsdrBoardKind board, OrionMkIIVariant variant, string? firmware) => board switch
+    {
+        HpsdrBoardKind.Hermes when firmware is "10.3" or "10.7" or "11.0b5" => P2CodecSidetoneRoute.Keyer,
+        HpsdrBoardKind.HermesII or HpsdrBoardKind.Angelia or
+            HpsdrBoardKind.Orion or HpsdrBoardKind.HermesC10 => P2CodecSidetoneRoute.Keyer,
+        // Saturn's EnableCW / SetMOX only enable the sidetone ramp in
+        // break-in or with PTT asserted. Bit 7 can still report a key in RX.
+        HpsdrBoardKind.OrionMkII when variant is OrionMkIIVariant.G2 or
+            OrionMkIIVariant.G2_1K => P2CodecSidetoneRoute.BreakInOrPtt,
+        HpsdrBoardKind.OrionMkII when variant is OrionMkIIVariant.OrionMkII or
+            OrionMkIIVariant.Anan7000DLE or OrionMkIIVariant.Anan8000DLE or
+            OrionMkIIVariant.AnvelinaPro3 => P2CodecSidetoneRoute.Keyer,
+        _ => P2CodecSidetoneRoute.None,
+    };
 
     /// <summary>
     /// True only for the OrionMkII-family variants whose gateware routes

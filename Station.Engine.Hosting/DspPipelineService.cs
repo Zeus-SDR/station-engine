@@ -81,6 +81,8 @@ public partial class DspPipelineService : BackgroundService,
     private double _operatorSMeterOffsetDb;
     private readonly StreamingHub _hub;
     private readonly IRxAudioSink[] _audioSinks;
+    private readonly IRxAudioSink[] _p2SpeakerSinks;
+    private readonly IRxAudioSink[] _otherAudioSinks;
     private readonly TxIqRing? _txIqRing;
     private readonly TransmitEgressGate _txEgressGate = new();
     internal TransmitEgressGate TxEgressGate => _txEgressGate;
@@ -922,10 +924,16 @@ public partial class DspPipelineService : BackgroundService,
     public long MonitorBacklog => Volatile.Read(ref _monInjW) - Volatile.Read(ref _monInjR);
 
     // Mix any queued monitor-inject audio into the RX block (consumer side).
-    private void MixMonitorInject(Span<float> dest)
+    private void MixMonitorInject(Span<float> dest, Span<float> speaker = default)
     {
         long w = Volatile.Read(ref _monInjW);
         long r = _monInjR;
+        if (!speaker.IsEmpty && w > r)
+        {
+            // Both mixes consume the same recorder samples with one ring advance.
+            bool pending = _monInjStartPending, started = _monInjStarted;
+            MixMonitorInject(_monitorInject, r, w, speaker, ref pending, ref started);
+        }
         r = MixMonitorInject(_monitorInject, r, w, dest, ref _monInjStartPending, ref _monInjStarted);
         Volatile.Write(ref _monInjR, r);
     }
@@ -1911,6 +1919,7 @@ public partial class DspPipelineService : BackgroundService,
     private long _txPixelDbgMs;
     private int _dispTicks, _rx1PanCnt, _rx1WfCnt;
     private readonly float[] _audioBuf = new float[AudioDrainCapacity];
+    private readonly float[] _p2SpeakerMix = new float[AudioDrainCapacity];
 
     private readonly float[] _lastTxPanBuf;
     private readonly float[] _lastTxWfBuf;
@@ -2121,6 +2130,8 @@ public partial class DspPipelineService : BackgroundService,
         // Materialise once at construction so the per-tick fan-out is an
         // array-index loop (no enumerator allocation, no LINQ on the hot path).
         _audioSinks = audioSinks.ToArray();
+        _p2SpeakerSinks = _audioSinks.Where(s => s.UsesP2SpeakerMix).ToArray();
+        _otherAudioSinks = _audioSinks.Where(s => !s.UsesP2SpeakerMix).ToArray();
         _sidetone = sidetone;
         _loggerFactory = loggerFactory;
         _txIngestFactory = txIngestFactory;
@@ -3662,16 +3673,49 @@ public partial class DspPipelineService : BackgroundService,
         _log.LogWarning(ex, "p3.wideband-display.poll.error");
     }
 
-    private void PublishAudio(in AudioFrame frame)
+    // Keep the two mixes separate before limiting or fading. Subtracting a
+    // sidetone after a nonlinear limiter cannot recover the receive samples.
+    private bool MixCwSidetone(Span<float> audio, out bool separateSpeakerMix)
     {
-        for (int i = 0; i < _audioSinks.Length; i++)
-            _audioSinks[i].Publish(in frame);
+        separateSpeakerMix = false;
+        if (_sidetone is null || !_sidetone.IsActive) return false;
+        if (_p2SpeakerSinks.Length == 0 || !_radio.P2KeyerMonitorsAtCodec)
+            return _sidetone.RenderInto(audio);
+
+        var speaker = _p2SpeakerMix.AsSpan(0, audio.Length);
+        audio.CopyTo(speaker);
+        separateSpeakerMix = _sidetone.RenderInto(audio, speaker);
+        return separateSpeakerMix;
     }
 
-    private void PublishCwSidetoneAudio(in AudioFrame frame)
+    private enum RxAudioLane { Ordinary, Duplex, CwSidetone }
+
+    private void PublishRxMix(in AudioFrame frame, RxAudioLane lane, bool separateSpeakerMix = false)
     {
-        for (int i = 0; i < _audioSinks.Length; i++)
-            _audioSinks[i].PublishCwSidetone(in frame);
+        var sinks = _audioSinks;
+        if (separateSpeakerMix)
+        {
+            var speakerFrame = frame with { Samples = _p2SpeakerMix.AsMemory(0, frame.SampleCount) };
+            PublishRxLane(_p2SpeakerSinks, in speakerFrame, lane);
+            sinks = _otherAudioSinks;
+        }
+        PublishRxLane(sinks, in frame, lane);
+    }
+
+    private static void PublishRxLane(IRxAudioSink[] sinks, in AudioFrame frame, RxAudioLane lane)
+    {
+        switch (lane)
+        {
+            case RxAudioLane.Ordinary:
+                foreach (var sink in sinks) sink.Publish(in frame);
+                break;
+            case RxAudioLane.Duplex:
+                foreach (var sink in sinks) sink.PublishDuplexRx(in frame);
+                break;
+            case RxAudioLane.CwSidetone:
+                foreach (var sink in sinks) sink.PublishCwSidetone(in frame);
+                break;
+        }
     }
 
     // Fan out a mute-EXEMPT frame (local monitor audio the operator explicitly
@@ -3683,12 +3727,6 @@ public partial class DspPipelineService : BackgroundService,
     {
         for (int i = 0; i < _audioSinks.Length; i++)
             _audioSinks[i].PublishExempt(in frame);
-    }
-
-    private void PublishDuplexRxAudio(in AudioFrame frame)
-    {
-        for (int i = 0; i < _audioSinks.Length; i++)
-            _audioSinks[i].PublishDuplexRx(in frame);
     }
 
     private void PublishDuplexRxBesideTxMonitorAudio(in AudioFrame frame)
@@ -3732,7 +3770,7 @@ public partial class DspPipelineService : BackgroundService,
 
         var span = audioBuf.AsSpan(0, count);
         span.Clear();
-        bool sidetoneWrote = _sidetone?.RenderInto(span) ?? false;
+        bool sidetoneWrote = MixCwSidetone(span, out bool separateSpeakerMix);
         // During a DUP over this whole block rides the duplex lane below, so
         // the sidetone-only lane would hand radio speakers the same sidetone
         // twice.
@@ -3746,12 +3784,14 @@ public partial class DspPipelineService : BackgroundService,
                 SampleRateHz: (uint)AudioOutputRateHz,
                 SampleCount: (ushort)count,
                 Samples: new ReadOnlyMemory<float>(audioBuf, 0, count));
-            PublishCwSidetoneAudio(in sidetoneFrame);
+            PublishRxMix(in sidetoneFrame, RxAudioLane.CwSidetone, separateSpeakerMix);
         }
-        if (externalRxCount > 0)
-            for (int i = 0; i < externalRxCount; i++) span[i] += externalRx[i];
         if (sidetoneWrote || externalRxCount > 0)
-            LimitRxAudioBuffer(span);
+        {
+            FinishSuppressedMix(span, externalRx[..externalRxCount]);
+            if (separateSpeakerMix)
+                FinishSuppressedMix(_p2SpeakerMix.AsSpan(0, count), externalRx[..externalRxCount]);
+        }
 
         double finalAudioRms = Rms(span);
         double finalAudioPeak = PeakAbs(span);
@@ -3774,12 +3814,33 @@ public partial class DspPipelineService : BackgroundService,
         // During a DUP transmission this block (silence, sidetone, Kiwi)
         // stands in for starved receive audio, so it rides the duplex lane and
         // radio speakers keep one continuous stream through the over.
-        if (_fullDuplexRxActiveForCurrentTx)
-            PublishDuplexRxAudio(in frame);
-        else
-            PublishAudio(in frame);
+        PublishRxMix(in frame, _fullDuplexRxActiveForCurrentTx ? RxAudioLane.Duplex : RxAudioLane.Ordinary,
+            separateSpeakerMix);
         if (sidetoneWrote || externalRxCount > 0)
             RxAudioAvailable?.Invoke(0, AudioOutputRateHz, new ReadOnlyMemory<float>(audioBuf, 0, count));
+    }
+
+    private int FinishRxMix(float[] audio, int count, int fadeRemaining, int externalRxCount, out int nextFade)
+    {
+        var local = audio.AsSpan(0, count);
+        LimitRxAudioBuffer(local);
+        nextFade = fadeRemaining;
+        if (fadeRemaining > 0)
+            nextFade = ApplyRxPostTxFadeIn(local, fadeRemaining, RxPostTxFadeInSamples);
+
+        // Kiwi bypasses the local receiver's post-TX fade.
+        if (externalRxCount > 0)
+        {
+            count = MixExternalRxIntoTxMonitor(audio, count, _kiwiMixBuf, externalRxCount);
+            LimitRxAudioBuffer(audio.AsSpan(0, count));
+        }
+        return count;
+    }
+
+    private static void FinishSuppressedMix(Span<float> audio, ReadOnlySpan<float> externalRx)
+    {
+        for (int i = 0; i < externalRx.Length; i++) audio[i] += externalRx[i];
+        LimitRxAudioBuffer(audio);
     }
 
     /// <summary>
@@ -10876,8 +10937,9 @@ public partial class DspPipelineService : BackgroundService,
                 // false immediately without touching the buffer.
                 // Under MON + DUP the TX monitor stands in for sidetone, exactly
                 // as it does when MON is on without DUP.
+                bool separateSpeakerMix = false;
                 if (!duplexRxUnderTxMonitor)
-                    _sidetone?.RenderInto(audioBuf.AsSpan(0, audioSampleCount));
+                    MixCwSidetone(audioBuf.AsSpan(0, audioSampleCount), out separateSpeakerMix);
 
                 // Mix any queued local-playback monitor audio (e.g. the Recorder
                 // plugin playing a clip back while not transmitting) into the RX
@@ -10888,41 +10950,22 @@ public partial class DspPipelineService : BackgroundService,
                 // the mute-exempt lane below. Not skipping here would sum recorder
                 // into the RX frame that the sink then drops => recorder inaudible.
                 if (!rxAudioMuted)
-                    MixMonitorInject(audioBuf.AsSpan(0, audioSampleCount));
+                    MixMonitorInject(audioBuf.AsSpan(0, audioSampleCount),
+                        separateSpeakerMix ? _p2SpeakerMix.AsSpan(0, audioSampleCount) : default);
                 // Preserve the established local-radio order: limit the fully
                 // processed local block first, then apply its post-TX fade.
-                LimitRxAudioBuffer(audioBuf.AsSpan(0, audioSampleCount));
-                int postTxFadeRemaining = Volatile.Read(ref _rxPostTxFadeInSamplesRemaining);
-                // Local audio that remained continuous through TX and drain
-                // must not receive a second fade. If it starved or Kiwi
-                // preempted it, retain the raised-cosine soft resume.
-                if (postTxFadeRemaining > 0 && localRxAudioContinuous)
+                int fadeRemaining = Volatile.Read(ref _rxPostTxFadeInSamplesRemaining);
+                if (fadeRemaining > 0 && localRxAudioContinuous)
                 {
-                    Volatile.Write(ref _rxPostTxFadeInSamplesRemaining, 0);
+                    fadeRemaining = 0;
                     _localRxAudioContinuousForCurrentTx = false;
+                    Volatile.Write(ref _rxPostTxFadeInSamplesRemaining, 0);
                 }
-                else if (postTxFadeRemaining > 0)
-                {
-                    int next = ApplyRxPostTxFadeIn(
-                        audioBuf.AsSpan(0, audioSampleCount),
-                        postTxFadeRemaining,
-                        RxPostTxFadeInSamples);
-                    Volatile.Write(ref _rxPostTxFadeInSamplesRemaining, next);
-                }
-
-                // Kiwi is independent of the local radio, so it bypasses local
-                // RX plugins, squelch, MOX fades, and the post-TX settle fade.
-                // A final safety limit is needed only after adding that external
-                // contribution to the already-limited local output.
-                if (externalRxCount > 0)
-                {
-                    audioSampleCount = MixExternalRxIntoTxMonitor(
-                        audioBuf,
-                        audioSampleCount,
-                        _kiwiMixBuf,
-                        externalRxCount);
-                    LimitRxAudioBuffer(audioBuf.AsSpan(0, audioSampleCount));
-                }
+                if (separateSpeakerMix)
+                    FinishRxMix(_p2SpeakerMix, audioSampleCount, fadeRemaining, externalRxCount, out _);
+                audioSampleCount = FinishRxMix(audioBuf, audioSampleCount, fadeRemaining, externalRxCount, out int nextFade);
+                if (fadeRemaining > 0)
+                    Volatile.Write(ref _rxPostTxFadeInSamplesRemaining, nextFade);
 
                 double finalAudioRms = Rms(audioBuf.AsSpan(0, audioSampleCount));
                 double finalAudioPeak = PeakAbs(audioBuf.AsSpan(0, audioSampleCount));
@@ -10951,11 +10994,11 @@ public partial class DspPipelineService : BackgroundService,
                 else if (suppressRxAudioForTx)
                 {
                     // Live receive audio inside the keyed/drain window (DUP).
-                    PublishDuplexRxAudio(in audioFrame);
+                    PublishRxMix(in audioFrame, RxAudioLane.Duplex, separateSpeakerMix);
                 }
                 else
                 {
-                    PublishAudio(in audioFrame);
+                    PublishRxMix(in audioFrame, RxAudioLane.Ordinary, separateSpeakerMix);
                 }
                 _productPluginAudio?.PublishRxAudio(
                     0, AudioOutputRateHz, audioBuf.AsSpan(0, audioSampleCount));
@@ -11016,7 +11059,7 @@ public partial class DspPipelineService : BackgroundService,
                 SampleRateHz: (uint)AudioOutputRateHz,
                 SampleCount: (ushort)monBlock,
                 Samples: new ReadOnlyMemory<float>(audioBuf, 0, monBlock));
-            PublishAudio(in injectFrame);
+            PublishRxMix(in injectFrame, RxAudioLane.Ordinary);
         }
 
         // RX master mute + Recorder local playback. The RX-publish block above kept

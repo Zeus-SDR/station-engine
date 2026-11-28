@@ -13,9 +13,8 @@ namespace Zeus.Server;
 /// — like the carrier itself in <see cref="CwEngine"/> — we synthesise the
 /// monitor tone in C# and mix it into the RX audio buffer just before the
 /// pipeline publishes the block. Sinking through the existing RX audio bus
-/// means every output that already plays band RX (browser WebSocket, native
-/// audio, TCI audio_stream) hears sidetone automatically; no per-sink
-/// special case.
+/// lets browser, native and TCI outputs hear both hardware and host keying.
+/// A radio that monitors its paddle locally needs only the host-keyed mix.
 ///
 /// Single instance per process — registered as a singleton. Multiple
 /// keying sources can drive it concurrently:
@@ -26,13 +25,9 @@ namespace Zeus.Server;
 /// </list>
 /// Calls to <see cref="Down"/> and <see cref="Up"/> are idempotent — two
 /// <c>Down</c> in a row do not double the envelope, and an <c>Up</c> with
-/// no preceding <c>Down</c> is a no-op. This lets the hardware-key path
-/// fire transition events without bookkeeping about who else might be keying.
-///
-/// A second, independent keying input drives a <see cref="HostIambicKeyer"/>
-/// from raw paddle levels (issue #2977, legacy Orion-MkII DLE gateware).
-/// Its output is OR'd with <see cref="Down"/>/<see cref="Up"/> so a CWX
-/// element and a paddle element can overlap without cutting each other.
+/// no preceding <c>Down</c> is a no-op. P2 has independent inputs for
+/// key status and the <see cref="HostIambicKeyer"/> that emulates legacy
+/// Orion paddles. The PC hears one tone while any of these inputs is keyed.
 /// </summary>
 public sealed class CwSidetoneSource
 {
@@ -59,34 +54,20 @@ public sealed class CwSidetoneSource
     // --- Hot-path state — read/written only by RenderInto (DSP thread) ---
 
     private double _phase;
-    // Last keyed value rendered. Compared against _keyed on each call so
-    // an external Down/Up between ticks triggers an envelope reset.
-    private bool _renderedKeyed;
-    // Samples since the last edge. Saturates at RampSamples (steady state
-    // for plateau / full release). Reset on every edge. Initialised to
-    // RampSamples so a freshly-constructed source reports as "release ramp
-    // already complete" — the idle fast path returns immediately without
-    // generating tone on the never-keyed-yet case.
-    private int _envelopePos = RampSamples;
-    private double _envelopeLevel;
-    private double _edgeStartLevel;
+    private Envelope _monitorEnvelope = new();
+    private Envelope _engineEnvelope = new();
 
-    // --- Cross-thread state ---
-
-    // Latest commanded key state. Volatile so DSP thread sees writes from
-    // CwEngine / ExternalPttService without a memory barrier.
+    // P2 key-jack status and CwEngine may overlap. A release from one
+    // source must not end the other's element.
     private volatile bool _keyed;
+    private volatile bool _hardwareKeyed;
 
     // Pitch is a single 4-byte field — volatile read/write is atomic on
     // every platform we ship to.
     private volatile int _pitchHz = 600;
     private volatile bool _enabled = true;
 
-    // Gain is read on the hot path and written from REST/UI thread. Wrap
-    // in a lock so DSP can't grab a half-updated float, even though the
-    // tear window on .NET is theoretical. Reads are fast (uncontended).
-    private float _gainLinear = (float)Math.Pow(10.0, -10.0 / 20.0);
-    private readonly object _gainLock = new();
+    private volatile float _gainLinear = (float)Math.Pow(10.0, -10.0 / 20.0);
 
     // --- Paddle-emulator mailbox (P2 RX thread → DSP render thread) ---
 
@@ -129,10 +110,12 @@ public sealed class CwSidetoneSource
     /// keying inputs are OR'd.</summary>
     public void Up() => _keyed = false;
 
+    internal void SetHardwareKey(bool down) => _hardwareKeyed = down;
+
     /// <summary>
     /// Publish the current raw paddle levels and keyer knobs. Callable from
     /// any thread (the Protocol-2 RX thread in production). Rising edges
-    /// are latched so a tap that fits between two <see cref="RenderInto"/>
+    /// are latched so a tap that fits between two <see cref="RenderInto(Span{float})"/>
     /// calls still produces an element.
     /// </summary>
     public void SetPaddles(bool dot, bool dash, HostIambicKeyerConfig config)
@@ -188,7 +171,7 @@ public sealed class CwSidetoneSource
     {
         double clamped = Math.Clamp(db, MinGainDb, MaxGainDb);
         float linear = (float)Math.Pow(10.0, clamped / 20.0);
-        lock (_gainLock) _gainLinear = linear;
+        _gainLinear = linear;
     }
 
     /// <summary>Published paddle-config holder. Equal configs share one
@@ -206,11 +189,11 @@ public sealed class CwSidetoneSource
     /// <summary>True when the generator is producing non-silence — either
     /// currently keyed, with an unprocessed release edge pending render,
     /// still inside the release ramp, or with the paddle emulator holding
-    /// timing state / a pending press. Test seam.</summary>
+    /// timing state / a pending press.</summary>
     internal bool IsActive =>
         _keyed
-        || _renderedKeyed
-        || _envelopePos < RampSamples
+        || _hardwareKeyed
+        || _monitorEnvelope.Active
         || (Volatile.Read(ref _paddleWord) & (LevelMask | PendingMask)) != 0
         || Volatile.Read(ref _resetRequested) != 0
         || !_paddleKeyer.IsIdle;
@@ -228,8 +211,15 @@ public sealed class CwSidetoneSource
     /// <returns>True if any non-zero samples were written. Useful for the
     /// caller to decide whether to skip a publish that would otherwise be
     /// pure silence.</returns>
-    public bool RenderInto(Span<float> dst)
+    public bool RenderInto(Span<float> dst) => RenderInto(dst, default);
+
+    // Both mixes use the same oscillator. The radio mix has its own envelope
+    // so a paddle release cannot bleed into it, even across a CWX attack.
+    internal bool RenderInto(Span<float> dst, Span<float> radio)
     {
+        if (!radio.IsEmpty && radio.Length < dst.Length)
+            throw new ArgumentException("The radio buffer must cover the full destination block.", nameof(radio));
+
         bool reset = Interlocked.Exchange(ref _resetRequested, 0) != 0;
         // And returns the word before the pending bits were cleared.
         int word = Interlocked.And(ref _paddleWord, ~PendingMask);
@@ -256,95 +246,74 @@ public sealed class CwSidetoneSource
             || latchedDot || latchedDash
             || liveDot || liveDash;
 
-        if (!paddleActive)
-        {
-            // Emulator idle, nothing pending: the Down/Up path is the
-            // original per-block renderer, bit-identical in output.
-            bool wantKeyed = _keyed;
-            if (wantKeyed != _renderedKeyed)
-            {
-                // An edge can arrive before the preceding ramp completes.
-                // Continue from its last rendered level instead of jumping to
-                // full amplitude on release or zero on a renewed attack.
-                _edgeStartLevel = _envelopeLevel;
-                _renderedKeyed = wantKeyed;
-                _envelopePos = 0;
-            }
-            // Fast path: not keying and the release ramp is done.
-            if (!wantKeyed && _envelopePos >= RampSamples) return false;
+        bool engineKeyed = _keyed;
+        bool hardwareKeyed = _hardwareKeyed;
+        if (!paddleActive && !engineKeyed && !hardwareKeyed && !_monitorEnvelope.Active)
+            return false;
 
-            int pitch = _pitchHz;
-            float gain;
-            lock (_gainLock) gain = _gainLinear;
-            // Don't synthesize a tone the operator can't hear — saves a sin()
-            // per sample when sidetone is dialed to -60 dB. Mirror the spec
-            // floor used by the gain setter.
-            if (gain < SilenceLinear) return false;
-
-            double phaseStep = 2.0 * Math.PI * pitch / OutputRateHz;
-            bool wroteNonZero = false;
-
-            for (int i = 0; i < dst.Length; i++)
-            {
-                MixSample(ref dst[i], wantKeyed, gain, phaseStep, ref wroteNonZero);
-            }
-            return wroteNonZero;
-        }
-
-        // Paddle emulator is live: step it every sample so its timing state
-        // never freezes, and detect keying edges per sample so iambic dits
-        // get their own attack/release instead of one long tone.
-        // SetGainDb's floor is -60 dB (1e-3), above SilenceLinear, so this
-        // loop always mixes. The Down/Up path above keeps its own silence
-        // check.
-        int paddlePitch = _pitchHz;
-        float paddleGain;
-        lock (_gainLock) paddleGain = _gainLinear;
-        double paddlePhaseStep = 2.0 * Math.PI * paddlePitch / OutputRateHz;
-        bool paddleWrote = false;
-
+        float gain = _gainLinear;
+        if (gain < SilenceLinear && !paddleActive) return false;
+        double phaseStep = 2.0 * Math.PI * _pitchHz / OutputRateHz;
+        bool enabled = _enabled;
+        bool wrote = false;
         for (int i = 0; i < dst.Length; i++)
         {
-            bool dot = liveDot || latchedDot;
-            bool dash = liveDash || latchedDash;
-            bool paddleOut = _paddleKeyer.Step(dot, dash, in config);
-            if (latchedDot && (_paddleKeyer.InPredot || _paddleKeyer.DotMemory))
-                latchedDot = false;
-            if (latchedDash && (_paddleKeyer.InPredash || _paddleKeyer.DashMemory))
-                latchedDash = false;
+            bool paddleOut = false;
+            if (paddleActive)
+            {
+                paddleOut = _paddleKeyer.Step(liveDot || latchedDot, liveDash || latchedDash, in config);
+                if (latchedDot && (_paddleKeyer.InPredot || _paddleKeyer.DotMemory))
+                    latchedDot = false;
+                if (latchedDash && (_paddleKeyer.InPredash || _paddleKeyer.DashMemory))
+                    latchedDash = false;
+                engineKeyed = _keyed;
+                hardwareKeyed = _hardwareKeyed;
+            }
 
-            bool wantKeyed = _keyed || paddleOut;
-            MixSample(ref dst[i], wantKeyed, paddleGain, paddlePhaseStep, ref paddleWrote);
+            double monitor = _monitorEnvelope.Advance(engineKeyed || hardwareKeyed || paddleOut);
+            double engine = _engineEnvelope.Advance(engineKeyed);
+            if (enabled && (monitor > 0 || engine > 0))
+            {
+                double sine = Math.Sin(_phase);
+                if (monitor > 0)
+                {
+                    dst[i] += (float)(gain * monitor * sine);
+                    wrote = true;
+                }
+                if (!radio.IsEmpty && engine > 0)
+                    radio[i] += (float)(gain * engine * sine);
+            }
+            _phase += phaseStep;
+            if (_phase > 2.0 * Math.PI) _phase -= 2.0 * Math.PI;
         }
-        return paddleWrote;
+        return wrote;
     }
 
-    private void AdvanceEnvelope(bool wantKeyed)
+    private struct Envelope()
     {
-        if (wantKeyed != _renderedKeyed)
-        {
-            _edgeStartLevel = _envelopeLevel;
-            _renderedKeyed = wantKeyed;
-            _envelopePos = 0;
-        }
-        double target = wantKeyed ? 1.0 : 0.0;
-        double progress = _envelopePos < RampSamples
-            ? 0.5 * (1.0 - Math.Cos(Math.PI * _envelopePos / RampSamples))
-            : 1.0;
-        _envelopeLevel = _edgeStartLevel + (target - _edgeStartLevel) * progress;
-        if (_envelopePos < RampSamples) _envelopePos++;
-    }
+        private bool _keyed;
+        private int _pos = RampSamples;
+        private double _level;
+        private double _edgeStart;
 
-    private void MixSample(ref float dst, bool wantKeyed, float gain, double phaseStep, ref bool wroteNonZero)
-    {
-        AdvanceEnvelope(wantKeyed);
-        double env = _envelopeLevel;
-        if (_enabled && env > 0.0)
+        public readonly bool Active => _keyed || _pos < RampSamples;
+
+        public double Advance(bool down)
         {
-            dst += (float)(gain * env * Math.Sin(_phase));
-            wroteNonZero = true;
+            if (down != _keyed)
+            {
+                // An edge can arrive before the preceding ramp completes.
+                _edgeStart = _level;
+                _keyed = down;
+                _pos = 0;
+            }
+            double target = down ? 1.0 : 0.0;
+            double progress = _pos < RampSamples
+                ? 0.5 * (1.0 - Math.Cos(Math.PI * _pos / RampSamples))
+                : 1.0;
+            _level = _edgeStart + (target - _edgeStart) * progress;
+            if (_pos < RampSamples) _pos++;
+            return _level;
         }
-        _phase += phaseStep;
-        if (_phase > 2.0 * Math.PI) _phase -= 2.0 * Math.PI;
     }
 }
