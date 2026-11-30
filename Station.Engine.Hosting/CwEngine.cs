@@ -676,12 +676,18 @@ public sealed class CwEngine : BackgroundService
         _radio.SetHostCwKeying(true);
         PublishStatus(CwEngineState.Sending, job.Text, job.Wpm, queueDepth, jobId: job.JobId);
         var pump = new IqPump(_ring, ForwardToDuc, ResolveTxRateHz(snap), basebandHz);
+        int rfLeadMs = ResolveRfLeadMs(_settings?.Get().RfDelayMs ?? CwSettingsStore.DefaultRfDelayMs);
         _log.LogInformation(
-            "cw.send text={Text} wpm={Wpm} mode={Mode} txVfo={TxVfo} txHz={TxHz}Hz lo={Lo}Hz baseband={Bb}Hz rate={Rate}Hz p2Forward={P2} loRealigned={LoRealigned}",
-            Truncate(job.Text), job.Wpm, snap.Mode, snap.TxVfo, txHz, snap.RadioLoHz, basebandHz, pump.RateHz, _pipeline is not null, loRealigned);
+            "cw.send text={Text} wpm={Wpm} mode={Mode} txVfo={TxVfo} txHz={TxHz}Hz lo={Lo}Hz baseband={Bb}Hz rate={Rate}Hz p2Forward={P2} loRealigned={LoRealigned} rfLeadMs={RfLeadMs}",
+            Truncate(job.Text), job.Wpm, snap.Mode, snap.TxVfo, txHz, snap.RadioLoHz, basebandHz, pump.RateHz, _pipeline is not null, loRealigned, rfLeadMs);
 
         try
         {
+            // PTT is up and nothing has keyed yet. Hold the first element back
+            // by the operator's RF key-down delay so the radio's and an
+            // external amplifier's T/R relays settle before RF (issue #3827).
+            // Sent as zero IQ, the same as a key-up gap, once per send.
+            await pump.EmitSilenceAsync(rfLeadMs, ct).ConfigureAwait(false);
             foreach (var symbol in MorseEncoder.EncodeSamples(job.Text, job.Wpm, pump.RateHz))
             {
                 ct.ThrowIfCancellationRequested();
@@ -991,6 +997,21 @@ public sealed class CwEngine : BackgroundService
             _producedSamples += n;
         }
 
+        /// <summary>Emit <paramref name="ms"/> of zero IQ, paced like any
+        /// other key-up gap. Zero or less emits nothing.</summary>
+        public async Task EmitSilenceAsync(int ms, CancellationToken ct)
+        {
+            long remaining = (long)RateHz * Math.Max(0, ms) / 1000;
+            while (remaining > 0)
+            {
+                ct.ThrowIfCancellationRequested();
+                int n = (int)Math.Min(ChunkSamples, remaining);
+                Emit(n, static _ => 0.0);
+                remaining -= n;
+                await PaceAsync(ct).ConfigureAwait(false);
+            }
+        }
+
         /// <summary>Wait until real time is within <see cref="LeadMs"/> of
         /// what has been produced. Returns immediately when behind.</summary>
         public Task PaceAsync(CancellationToken ct)
@@ -1091,6 +1112,15 @@ public sealed class CwEngine : BackgroundService
         }
         return buf;
     }
+
+    /// <summary>
+    /// PTT-to-RF lead for a CW+ send, from the CW "RF key-down delay" setting.
+    /// The setting off (-1) keeps the send undelayed. Unlike the radio's own
+    /// keyer there is no per-WPM limit: the lead runs once, before the first
+    /// element, and does not touch element timing.
+    /// </summary>
+    internal static int ResolveRfLeadMs(int rfDelayMsSetting) =>
+        Math.Clamp(rfDelayMsSetting, 0, 255);
 
     internal static int ResolveBasebandHz(StateDto state)
     {

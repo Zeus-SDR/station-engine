@@ -93,4 +93,18 @@ public static class BandUtils
         <  54_000_000 => "6m",
         _             => null,
     };
+
+    /// <summary>
+    /// Resolve the per-band antenna row a hardware frequency uses. Unlike
+    /// <see cref="FreqToBand"/> this never returns null: below 160m (LF, the
+    /// AM broadcast band) the 160m row applies and above 6m the 6m row
+    /// applies, so an operator can still pick an antenna there. Thetis
+    /// <c>Alex.AntBandFromFreq</c> does the same at those two outer ends
+    /// instead of forcing ANT1. Between ham bands Zeus keeps its own
+    /// nearest-lower <see cref="FreqToBand"/> edges (Thetis uses midpoints).
+    /// Antenna routing only — PA gain, OC pins and band memory keep using
+    /// <see cref="FreqToBand"/>.
+    /// </summary>
+    public static string AntennaBandFor(long hardwareHz) =>
+        FreqToBand(hardwareHz) ?? (hardwareHz < 1_800_000 ? "160m" : "6m");
 }
