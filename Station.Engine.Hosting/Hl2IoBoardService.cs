@@ -26,6 +26,7 @@ public sealed class Hl2IoBoardService : BackgroundService
     // Retries for a connection that has never detected a board are bounded: an
     // HL2 without one that keeps timing out stops after this many attempts.
     private const int UndetectedRecoveryAttempts = 5;
+    private const string UnavailableReason = "HL2 IO Board is unavailable; reconnect before transmitting";
 
     private sealed record Command(string Action, byte Outputs, Protocol1Client Client, CancellationToken Token)
     {
@@ -42,6 +43,13 @@ public sealed class Hl2IoBoardService : BackgroundService
     private long _foreignIntent;
     private long _tuneIntentEpoch;
     private string? _inhibit;
+    // Set when a loss inhibited transmit without alerting; any SetInhibit call
+    // ends it. Written only by the service loop.
+    private volatile bool _alertPending;
+    // A key request, or the radio's own key, arrived while the alert was pending.
+    // A request is refused by the inhibit and the radio's key cannot be, so either
+    // way the operator is owed the alert even if recovery then succeeds (issue #3841).
+    private volatile bool _keyRequestedWhilePending;
     private int _deferLogged;
     private int _lastLoggedInputs = -1;
     internal Func<Protocol1Client, IHl2I2cTransport> TransportFactory { get; set; } = client => client.Hl2I2c;
@@ -77,6 +85,7 @@ public sealed class Hl2IoBoardService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         Protocol1Client? previous = null;
+        Protocol1Client? keyWatched = null;
         IHl2I2cTransport? transport = null;
         Hl2IoBoardSession? session = null;
         bool recoveryPending = false;
@@ -92,6 +101,12 @@ public sealed class Hl2IoBoardService : BackgroundService
             {
                 var client = _radio.ActiveClient as Protocol1Client;
                 if (client?.BoardKind != HpsdrBoardKind.HermesLite2 || _radio.Snapshot().Status != ConnectionStatus.Connected) client = null;
+                if (!ReferenceEquals(keyWatched, client))
+                {
+                    if (keyWatched is not null) keyWatched.HardwarePttChanged -= OnHardwarePttChanged;
+                    if (client is not null) client.HardwarePttChanged += OnHardwarePttChanged;
+                    keyWatched = client;
+                }
                 bool clientChanged = !ReferenceEquals(previous, client);
                 if (clientChanged)
                 {
@@ -110,6 +125,11 @@ public sealed class Hl2IoBoardService : BackgroundService
                     polls = 0;
                     _status = new(Supported: client is not null);
                 }
+
+                // The inhibit cannot stop the radio's own key, and a refused key request
+                // must not fail silently, so either one raises a pending alert.
+                if (_alertPending && client is not null && (_keyRequestedWhilePending || client.HardwarePtt) && IsCurrent(client))
+                    SetInhibit(UnavailableReason);
 
                 bool recoveringNow = recoveryPending && session is null && client is not null
                     && Environment.TickCount64 >= nextRecoveryMs;
@@ -163,6 +183,10 @@ public sealed class Hl2IoBoardService : BackgroundService
                         nextRecoveryMs = Environment.TickCount64 + RecoveryBackoffMs(recoveryFailures);
                         _log.LogDebug(ex, recoveringNow ? "hl2.io.recovery unavailable" : "hl2.io.detect unavailable");
                     }
+                    // A loss seen in receive alerts the operator only once the first
+                    // recovery attempt has failed too (issue #3841).
+                    if (_alertPending && recoveringNow && session is null && IsCurrent(client))
+                        SetInhibit(UnavailableReason);
                 }
 
                 if (session is not null && client is not null)
@@ -200,7 +224,8 @@ public sealed class Hl2IoBoardService : BackgroundService
                                         }).ConfigureAwait(false);
                             }
                             if (!IsCurrent(client)) continue;
-                            if (!_tx.Safety.Hl2IoBoardNeedsSync(_radio.Snapshot())) SetInhibit(null);
+                            if (!_tx.Safety.Hl2IoBoardNeedsSync(_radio.Snapshot()))
+                                SetInhibit(_alertPending && _keyRequestedWhilePending ? UnavailableReason : null);
                             if (_tuner is not null)
                             {
                                 if (Interlocked.Read(ref _foreignIntent) != Interlocked.Read(ref _tuneIntentEpoch))
@@ -215,13 +240,24 @@ public sealed class Hl2IoBoardService : BackgroundService
                     catch (Exception ex) when (ex is IOException or TimeoutException or ArgumentException)
                     {
                         if (!IsCurrent(client)) continue;
-                        SetInhibit("HL2 IO Board is unavailable; reconnect before transmitting");
+                        recoveryPending = ex is IOException or TimeoutException;
+                        // Transmit is refused at once either way. A single lost I2C answer
+                        // is routine on a busy link and recovers on its own (issue #3841),
+                        // so in receive the alert waits for the first recovery attempt.
+                        // It is raised now on air, during a tuner cycle, when no recovery
+                        // will run, or when the previous loss has not been cleared yet.
+                        if (recoveryPending && !_alertPending && _tuner?.IsActive != true && TryDeferUnavailableAlert(client))
+                        {
+                            _keyRequestedWhilePending = false;
+                            _alertPending = true;
+                        }
+                        else
+                            SetInhibit(UnavailableReason);
                         _tuner?.Disconnect();
                         _tuner?.Dispose();
                         _tuner = null;
                         _status = session.Status with { Present = false, Error = ex.Message };
                         session = null;
-                        recoveryPending = ex is IOException or TimeoutException;
                         recoveryFailures = 0;
                         nextRecoveryMs = Environment.TickCount64 + RecoveryBackoffMs(recoveryFailures);
                         _log.LogWarning(ex, "hl2.io.connection lost");
@@ -276,6 +312,7 @@ public sealed class Hl2IoBoardService : BackgroundService
         {
             _tx.TransmitRequested -= OnTransmitRequested;
             _settings.Changed -= OnSettingsChanged;
+            if (keyWatched is not null) keyWatched.HardwarePttChanged -= OnHardwarePttChanged;
             _tuner?.Disconnect();
             _tuner?.Dispose();
             _commands.Writer.TryComplete();
@@ -298,6 +335,24 @@ public sealed class Hl2IoBoardService : BackgroundService
         if (reason is not null && reason != _inhibit)
             _tx.TryTripForAlert(AlertKind.ExternalHardwareFault, reason);
         _inhibit = reason;
+        _alertPending = false;
+        _keyRequestedWhilePending = false;
+    }
+
+    // Inhibits transmit without alerting, only while every Zeus transmit intent
+    // is idle and the radio reports no PTT of its own. The check and the inhibit
+    // share the transition lock, so a key-on already past admission is refused
+    // here and still gets the alert's trip to safe idle.
+    private bool TryDeferUnavailableAlert(Protocol1Client client)
+    {
+        bool deferred = false;
+        _tx.TryRunWithTransmitIdle(() =>
+        {
+            if (client.HardwarePtt) return;
+            _tx.Safety.SetHl2IoBoardInhibit(UnavailableReason);
+            deferred = true;
+        }, out _);
+        return deferred;
     }
 
     private bool IsCurrent(Protocol1Client client) => ConnectionCurrentOverrideForTests?.Invoke(client)
@@ -378,9 +433,18 @@ public sealed class Hl2IoBoardService : BackgroundService
             + "if transmit stays blocked, check the rear KEY/PTT input", inputs);
     }
 
+    // Edge, not level: a key-down shorter than one loop pass or one recovery
+    // attempt would never be seen by the loop's own check.
+    private void OnHardwarePttChanged(bool keyed)
+    {
+        if (keyed && _alertPending) _keyRequestedWhilePending = true;
+    }
+
     private void OnTransmitRequested(MoxSource source)
     {
-        if (source != MoxSource.Hl2IoBoard) Interlocked.Increment(ref _foreignIntent);
+        if (source == MoxSource.Hl2IoBoard) return;
+        Interlocked.Increment(ref _foreignIntent);
+        if (_alertPending) _keyRequestedWhilePending = true;
     }
 
     private sealed class TunerRadio(TxService tx, Func<bool> intentUnchanged) : IHl2IoBoardTunerRadio

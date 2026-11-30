@@ -2179,6 +2179,20 @@ public sealed partial class RadioService : IDisposable
             ? $"xvtr:{band.Id}"
             : BandUtils.FreqToBand(rfHz);
 
+    // The antenna row RecomputePaAndPush resolves for a frequency. Differs
+    // from RuntimeBandKey outside 160m..6m, where that key is null on both
+    // sides but the relays follow the 160m row below and the 6m row above.
+    private string RuntimeAntennaRow(long rfHz) =>
+        TryResolveTransverterBand(rfHz, out _)
+            ? AntennaSettingsStore.XvtrBand
+            : BandUtils.AntennaBandFor(ToHardwareFrequencyHz(rfHz));
+
+    // True when a retune changes anything RecomputePaAndPush resolves per
+    // band: the PA / OC band key, or the antenna row.
+    private bool BandRoutingChanged(long previousRfHz, long nextRfHz) =>
+        RuntimeBandKey(previousRfHz) != RuntimeBandKey(nextRfHz)
+        || RuntimeAntennaRow(previousRfHz) != RuntimeAntennaRow(nextRfHz);
+
     // Highest receive frequency the active hardware path can tune natively.
     // Zero means "not widened": the Hermes-class 60 MHz default applies. A
     // receive-only source that tunes far beyond a Hermes ADC span (an RTL-SDR
@@ -2562,7 +2576,7 @@ public sealed partial class RadioService : IDisposable
         long previousTx;
         lock (_sync) previousTx = TxFrequencyHzLocked(_state);
         Mutate(s => WithRx2(s, r => r with { VfoHz = clamped }));
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
         {
             RecomputePaAndPush();
         }
@@ -2611,15 +2625,14 @@ public sealed partial class RadioService : IDisposable
                 return s with { VfoHz = vfoHz, RadioLoHz = ddsHz };
             });
             PushPrimaryRadioFrequency(ddsHz);
-            if (RuntimeBandKey(before.VfoHz) != RuntimeBandKey(vfoHz))
+            if (BandRoutingChanged(before.VfoHz, vfoHz))
                 RecomputePaAndPush();
             return Snapshot();
         }
 
         long previousTxHz = RadioFrequencyResolver.TxFrequencyHz(before);
         Mutate(s => WithRx2(s, r => r with { VfoHz = vfoHz }));
-        if (RuntimeBandKey(previousTxHz)
-            != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
+        if (BandRoutingChanged(previousTxHz, RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
         {
             RecomputePaAndPush();
         }
@@ -2842,7 +2855,7 @@ public sealed partial class RadioService : IDisposable
         });
         var snap = Snapshot();
         PushCwKeyerEnabledToP1();
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(snap)))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(snap)))
         {
             RecomputePaAndPush();
         }
@@ -2887,7 +2900,7 @@ public sealed partial class RadioService : IDisposable
         });
         var snap = Snapshot();
         PushCwKeyerEnabledToP1();
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(snap)))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(snap)))
         {
             RecomputePaAndPush();
         }
@@ -2943,7 +2956,7 @@ public sealed partial class RadioService : IDisposable
         error = null;
         if (!applied) return true;
         PushCwKeyerEnabledToP1();
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(state)))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(state)))
             RecomputePaAndPush();
         return true;
     }
@@ -2982,7 +2995,7 @@ public sealed partial class RadioService : IDisposable
         }, out bool applied);
         if (!applied) return Snapshot();
         var snap = Snapshot();
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(snap)))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(snap)))
             RecomputePaAndPush();
         return snap;
     }
@@ -3010,7 +3023,7 @@ public sealed partial class RadioService : IDisposable
         }, out bool applied);
         if (!applied) return Snapshot();
         var snap = Snapshot();
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(snap)))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(snap)))
             RecomputePaAndPush();
         return snap;
     }
@@ -3121,7 +3134,7 @@ public sealed partial class RadioService : IDisposable
                 r => r with { VfoHz = oldA });
         });
         PushPrimaryRadioFrequency(CwOffset.EffectiveLoHz(mode, newA));
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
         {
             RecomputePaAndPush();
         }
@@ -3203,10 +3216,10 @@ public sealed partial class RadioService : IDisposable
                         ThrowIfPaCalibrationInvariantMutation("VFO");
                     return s with { VfoHz = clamped };
                 });
-                if (RuntimeBandKey(previous) != RuntimeBandKey(clamped))
+                if (BandRoutingChanged(previous, clamped))
                 {
                     RecomputePaAndPush();
-                    if (!fromExternal)
+                    if (!fromExternal && RuntimeBandKey(previous) != RuntimeBandKey(clamped))
                     {
                         var newBand = RuntimeBandKey(clamped);
                         var afterMode = RestoreBandMode(newBand);
@@ -3242,10 +3255,10 @@ public sealed partial class RadioService : IDisposable
         // crossing occurred (same bytes re-pushed). Also recall the new band's
         // last-used demod mode (operator tunes only — fromExternal CAT/TCI keep
         // their own mode).
-        if (RuntimeBandKey(previous) != RuntimeBandKey(clamped))
+        if (BandRoutingChanged(previous, clamped))
         {
             RecomputePaAndPush();
-            if (!fromExternal)
+            if (!fromExternal && RuntimeBandKey(previous) != RuntimeBandKey(clamped))
             {
                 var newBand = RuntimeBandKey(clamped);
                 var afterMode = RestoreBandMode(newBand);
@@ -3462,7 +3475,7 @@ public sealed partial class RadioService : IDisposable
         lock (_sync) { previous = _state.RadioLoHz; }
         Mutate(s => s with { RadioLoHz = clamped });
         PushPrimaryRadioFrequency(clamped);
-        if (RuntimeBandKey(previous) != RuntimeBandKey(clamped))
+        if (BandRoutingChanged(previous, clamped))
         {
             RecomputePaAndPush();
         }
@@ -4220,7 +4233,7 @@ public sealed partial class RadioService : IDisposable
             else SetReceiverVfo(txIndex, reversedDialHz);
         }
 
-        if (RuntimeBandKey(previousTx) != RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
+        if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(Snapshot())))
             RecomputePaAndPush();
         return Snapshot();
     }
@@ -6986,17 +6999,15 @@ public sealed partial class RadioService : IDisposable
         var xvtrAntSel = _antennaStore?.GetBand(AntennaSettingsStore.XvtrBand) ?? defaultAntSel;
         var txAntSel = txThroughTransverter
             ? xvtrAntSel
-            : (_antennaStore is not null && hardwareBandName is not null
-                ? _antennaStore.GetBand(hardwareBandName)
-                : defaultAntSel);
+            : (_antennaStore?.GetBand(BandUtils.AntennaBandFor(hardwareTxHz))
+                ?? defaultAntSel);
+        // Outside 160m..6m the nearest antenna row applies (BandUtils.AntennaBandFor),
+        // so the operator's pick still reaches the relays on the broadcast band.
         long hardwareRxHz = ToHardwareFrequencyHz(stateSnap.VfoHz);
-        string? rxBandName = BandUtils.FreqToBand(hardwareRxHz);
         var rxAntSel = rxThroughTransverter
             ? xvtrAntSel
-            : (_antennaStore is not null && rxBandName is not null
-                ? _antennaStore.GetBand(rxBandName)
-                : new AntennaBandSelection(
-                    rxBandName ?? "unknown", HpsdrAntenna.Ant1, HpsdrAntenna.Ant1, RxAuxInputSel.None));
+            : (_antennaStore?.GetBand(BandUtils.AntennaBandFor(hardwareRxHz))
+                ?? defaultAntSel);
         var antSel = txAntSel with
         {
             RxAnt = rxAntSel.RxAnt,
