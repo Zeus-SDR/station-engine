@@ -189,7 +189,7 @@ public sealed class FrequencyCalibrationService
                 // Calibration drives the LO absolutely; bypass the frozen-NCO
                 // auto-recenter heuristic so the hardware lands at exactly the
                 // commanded freq.
-                _radio.SetVfo(commandedLoHz, fromExternal: true);
+                _radio.SetReceiveProbeVfo(commandedLoHz);
 
                 await Task.Delay(SettleMs, ct).ConfigureAwait(false);
 

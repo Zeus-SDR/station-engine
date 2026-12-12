@@ -248,5 +248,8 @@ internal sealed class ExternalProtocol3TxDspEngine : IDspEngine, ITxWaveformSour
     public void SetTxMonitorEnabled(bool enabled) => _inner.SetTxMonitorEnabled(enabled);
     public int ReadTxMonitorAudio(Span<float> output) => _inner.ReadTxMonitorAudio(output);
     public bool IsTxMonitorOn => _inner.IsTxMonitorOn;
+    public void SetPublicTransmitMonitorDemand(bool demand) => _inner.SetPublicTransmitMonitorDemand(demand);
+    public void FeedPublicTransmitIq(ReadOnlySpan<float> iqInterleaved) => _inner.FeedPublicTransmitIq(iqInterleaved);
+    public int ReadPublicTransmitAudio(Span<float> output) => _inner.ReadPublicTransmitAudio(output);
     public void Dispose() => _inner.Dispose();
 }

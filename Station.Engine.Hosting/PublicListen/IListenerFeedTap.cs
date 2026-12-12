@@ -36,6 +36,15 @@ internal interface IListenerFeedTap
     /// <summary>True while a listener wants listen-along RX1 audio. One volatile read.</summary>
     bool WantsListenAlong { get; }
 
+    /// <summary>True while a listener has requested the station's transmit audio.</summary>
+    bool WantsTransmitAudio => false;
+
+    /// <summary>Publish the keyed status ahead of the first transmit audio.</summary>
+    void NoteTransmitAudioReady() { }
+
+    /// <summary>Demodulated mono audio from IQ accepted by the keyed radio's TX egress.</summary>
+    void OfferTransmitAudio(ReadOnlySpan<float> mono, int sampleRateHz) { }
+
     /// <summary>An RX1 (RxId 0) display frame about to be broadcast to operator clients.</summary>
     void OfferDisplayFrame(in DisplayFrame frame);
 

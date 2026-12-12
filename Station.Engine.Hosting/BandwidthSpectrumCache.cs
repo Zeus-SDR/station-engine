@@ -19,7 +19,7 @@ internal sealed class BandwidthSpectrumCache
     internal long DemandUntil => Volatile.Read(ref _demandUntil);
 
     internal void Publish(object context, ReadOnlySpan<float> nativeDescendingBins, int rate,
-        long generation, double center, long now, long captureUnixMs, double offsetDb)
+        long generation, double center, long now, long captureUnixMs, double offsetDb, bool receive = false)
     {
         // HTTP copies can never make a real-time producer wait.
         if (!Monitor.TryEnter(_gate)) return;
@@ -35,7 +35,8 @@ internal sealed class BandwidthSpectrumCache
             for (int i = 0; i < _count; i++)
             {
                 float value = nativeDescendingBins[_count - 1 - i];
-                _bins[i] = float.IsFinite(value) ? (float)(value + offsetDb) : -200f;
+                _bins[i] = receive ? DspPipelineService.CalibrateReceiveDisplayBin(value, offsetDb)
+                    : float.IsFinite(value) ? (float)(value + offsetDb) : -200f;
             }
             _center = center; _updatedAt = now; _captureUnixMs = captureUnixMs; _seq++;
         }

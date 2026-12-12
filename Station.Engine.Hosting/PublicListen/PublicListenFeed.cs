@@ -50,6 +50,7 @@ public sealed class PublicListenFeed : IPublicListenFeed, IListenerFeedTap, IDis
     private readonly PublicTransmitHold _hold;
     private readonly Func<PublicStationStatusDto?> _statusSource;
     private readonly Func<bool> _widebandCapable;
+    private readonly Func<bool> _canOfferTransmitAudio;
     private readonly TimeProvider _time;
     private readonly ILogger _log;
     private readonly ITimer? _statusTimer;
@@ -74,6 +75,7 @@ public sealed class PublicListenFeed : IPublicListenFeed, IListenerFeedTap, IDis
     private string? _lastStatusKey;
     private long _lastStatusTimestamp;
     private bool _statusEverEmitted;
+    private volatile bool _lastStatusTransmitHeld;
 
     private uint _spectrumSeq;
     private uint _statusSeq;
@@ -87,11 +89,13 @@ public sealed class PublicListenFeed : IPublicListenFeed, IListenerFeedTap, IDis
         TimeProvider? time = null,
         ILogger<PublicListenFeed>? log = null,
         bool startStatusTimer = true,
-        Func<bool>? widebandCapable = null)
+        Func<bool>? widebandCapable = null,
+        Func<bool>? canOfferTransmitAudio = null)
     {
         _hold = hold ?? throw new ArgumentNullException(nameof(hold));
         _statusSource = statusSource ?? throw new ArgumentNullException(nameof(statusSource));
         _widebandCapable = widebandCapable ?? (() => false);
+        _canOfferTransmitAudio = canOfferTransmitAudio ?? (() => false);
         _time = time ?? TimeProvider.System;
         _log = (ILogger?)log ?? NullLogger.Instance;
         if (startStatusTimer)
@@ -105,6 +109,21 @@ public sealed class PublicListenFeed : IPublicListenFeed, IListenerFeedTap, IDis
     public bool WantsListenAlong => HasDemand(ListenerFeedDemandFlags.ListenAlong);
 
     public bool WantsWideband => HasDemand(ListenerFeedDemandFlags.Wideband);
+
+    public bool WantsTransmitAudio => HasDemand(ListenerFeedDemandFlags.TransmitAudio);
+
+    public void NoteTransmitAudioReady()
+    {
+        if (!_lastStatusTransmitHeld && _canOfferTransmitAudio())
+            PumpStatus();
+    }
+
+    public void OfferTransmitAudio(ReadOnlySpan<float> mono, int sampleRateHz)
+    {
+        if (!WantsTransmitAudio || !_canOfferTransmitAudio()) return;
+        NoteTransmitAudioReady();
+        EmitMonoAudio(PublicStreamId.TransmitAudio, mono, sampleRateHz, mute: false);
+    }
 
     public bool IsTransmitHeld => _hold.IsHeld;
 
@@ -131,7 +150,8 @@ public sealed class PublicListenFeed : IPublicListenFeed, IListenerFeedTap, IDis
     {
         int next = (int)(demand & (ListenerFeedDemandFlags.OperatorView
             | ListenerFeedDemandFlags.ListenAlong
-            | ListenerFeedDemandFlags.Wideband));
+            | ListenerFeedDemandFlags.Wideband
+            | ListenerFeedDemandFlags.TransmitAudio));
         int prev = Interlocked.Exchange(ref _demand, next);
         if (prev == 0 && next != 0)
         {
@@ -307,12 +327,16 @@ public sealed class PublicListenFeed : IPublicListenFeed, IListenerFeedTap, IDis
     /// <summary>A listener receiver's own mono audio (guest or virtual), under the transmit hold.</summary>
     private void EmitReceiverAudio(byte streamId, ReadOnlySpan<float> mono, int sampleRateHz, double captureUnixMs)
     {
+        // Same order as listen-along: poll the hold first, then the capture-time guard.
+        bool mute = _hold.IsHeld || _hold.WasCapturedWhileHeld(captureUnixMs);
+        EmitMonoAudio(streamId, mono, sampleRateHz, mute);
+    }
+
+    private void EmitMonoAudio(byte streamId, ReadOnlySpan<float> mono, int sampleRateHz, bool mute)
+    {
         if (Volatile.Read(ref _sinks).Length == 0) return;
         int count = mono.Length;
         if (count <= 0 || sampleRateHz <= 0) return;
-        // Same order as listen-along: poll the hold first (keeps the keyed stamp
-        // fresh), then the capture-time guard for audio captured while keyed.
-        bool mute = _hold.IsHeld || _hold.WasCapturedWhileHeld(captureUnixMs);
         for (int start = 0; start < count; start += MaxSamplesPerFrame)
         {
             int n = Math.Min(MaxSamplesPerFrame, count - start);
@@ -407,12 +431,14 @@ public sealed class PublicListenFeed : IPublicListenFeed, IListenerFeedTap, IDis
                 if (_statusEverEmitted)
                 {
                     var since = _time.GetElapsedTime(_lastStatusTimestamp, now);
-                    if (since < StatusMinInterval) return;
+                    bool expeditedTransmitEdge = held != _lastStatusTransmitHeld && WantsTransmitAudio;
+                    if (since < StatusMinInterval && !expeditedTransmitEdge) return;
                     if (!changed && since < StatusKeepalive) return;
                 }
                 _lastStatusKey = key;
                 _lastStatusTimestamp = now;
                 _statusEverEmitted = true;
+                _lastStatusTransmitHeld = held;
                 frame = PublicStationStatusCodec.Encode(status, ++_statusSeq, UnixNowMs());
             }
             Emit(frame);

@@ -36,17 +36,18 @@ internal sealed class ExpertAmpServerTunePreflight(
     private static readonly TimeSpan MaximumIdentityProbe = TimeSpan.FromMilliseconds(900);
 
     public async Task<AmplifierTunePreflightResult> PrepareAsync(
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool explicitAmplifierTune = false)
     {
         var config = taurus.Config;
         if (!features.IsActive(PluginId))
             return AmplifierTunePreflightResult.Success();
+        var bypass = config.BypassAutoTune && !explicitAmplifierTune;
         if (config.ExpertServerUrl.Length == 0)
         {
             if (!config.Enabled)
                 return Fail(
                     "The Taurus feature is active, but neither direct amplifier communication nor an Expert Amp Server URL is configured.");
-            var direct = await taurus.TuneAsync(cancellationToken).ConfigureAwait(false);
+            var direct = await taurus.TuneAsync(cancellationToken, armTuner: !bypass).ConfigureAwait(false);
             if (direct.Error is not null) return Fail(direct.Error);
             if (!features.IsActive(PluginId) || !ReferenceEquals(config, taurus.Config))
                 return Fail("The Taurus feature or direct amplifier configuration changed while TUNE was arming; RF was not keyed.");
@@ -84,6 +85,13 @@ internal sealed class ExpertAmpServerTunePreflight(
                     "spe-taurus.expert-server tune preflight identity unresolved model={Model} banner=absent",
                     string.IsNullOrWhiteSpace(status.ModelName) ? "(none)" : status.ModelName);
                 return Fail(reason);
+            }
+            if (bypass)
+            {
+                if (before.Tune)
+                    return Fail("Taurus TUNE is already armed. Clear it before tuning with an external tuner.");
+                return await ConfirmReadyAsync(client, config, identityConfirmed, token)
+                    .ConfigureAwait(false);
             }
             if (before.Tune)
                 return await ConfirmReadyAsync(client, config, identityConfirmed, token)

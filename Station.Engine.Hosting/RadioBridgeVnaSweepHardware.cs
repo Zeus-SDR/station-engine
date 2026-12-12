@@ -96,7 +96,7 @@ public sealed class RadioBridgeVnaSweepHardware : IVnaSweepHardware, IDisposable
                     if (_radio.Snapshot().VfoHz != expectedVfo)
                         throw new InvalidOperationException("The radio frequency changed during the antenna sweep.");
                     DrainSamples();
-                    _radio.SetVfo(frequencyHz, fromExternal: true);
+                    _radio.SetReceiveProbeVfo(frequencyHz);
                     expectedVfo = frequencyHz;
                 },
                 () =>

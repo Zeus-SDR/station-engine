@@ -1207,6 +1207,8 @@ public partial class DspPipelineService : BackgroundService,
         new short[Zeus.Protocol2.Protocol2Client.WidebandMaxFrameSamples];
     private readonly float[] _widebandPanBuf = new float[WidebandSpectrumAnalyzer.DisplayWidth];
     private readonly float[] _widebandWfBuf = new float[WidebandSpectrumAnalyzer.DisplayWidth];
+    private float[] _widebandPanCalibratedBuf = new float[WidebandSpectrumAnalyzer.DisplayWidth];
+    private float[] _widebandWfCalibratedBuf = new float[WidebandSpectrumAnalyzer.DisplayWidth];
     private readonly float[] _widebandPanDecimatedBuf = new float[WidebandSpectrumAnalyzer.DisplayWidth];
     private readonly float[] _widebandWfDecimatedBuf = new float[WidebandSpectrumAnalyzer.DisplayWidth];
     private bool _widebandFramePending;
@@ -1591,6 +1593,10 @@ public partial class DspPipelineService : BackgroundService,
     private DiversityOutput _divOutput;
     private double _divWeightI = 1.0, _divWeightQ;
     private double[] _divCombineBuf = [];
+    // Process-lifetime totals for P2 RX1 frames handled with diversity enabled.
+    private long _divPairedFrames;
+    private long _divRx1OnlyFallbackFrames;
+    private long _divFrameLogMs;
     // AGC mode + custom params latch (issue: DSP controls Thetis parity §4).
     // Same change-detect pattern as _appliedNr — SetAgc only fires when the
     // config actually moves. Seeded to Med so a connect landing on the Med
@@ -1890,6 +1896,8 @@ public partial class DspPipelineService : BackgroundService,
     // ExecuteAsync), so no synchronisation is needed.
     private readonly float[] _panBuf;
     private readonly float[] _wfBuf;
+    private float[] _rxPanCalibratedBuf;
+    private float[] _rxWfCalibratedBuf;
     private readonly float[] _panDecimatedBuf;
     private readonly float[] _wfDecimatedBuf;
     // Last fresh TX-analyzer pan/wf frame captured this transmission. Reused
@@ -2167,6 +2175,8 @@ public partial class DspPipelineService : BackgroundService,
         }
         _panBuf = new float[_panadapterWidth];
         _wfBuf = new float[_panadapterWidth];
+        _rxPanCalibratedBuf = new float[_panadapterWidth];
+        _rxWfCalibratedBuf = new float[_panadapterWidth];
         _panDecimatedBuf = new float[_panadapterWidth];
         _wfDecimatedBuf = new float[_panadapterWidth];
         _lastTxPanBuf = new float[_panadapterWidth];
@@ -3512,6 +3522,12 @@ public partial class DspPipelineService : BackgroundService,
         if (sourceGeneration == Interlocked.Read(ref _widebandSourceGeneration) &&
             Volatile.Read(ref _p2WidebandTransportEnabled) != 0)
         {
+            // Raw wideband packets contain physical ADC 0 only, regardless of
+            // RX1's selected ADC or primary DDC route. Diagnostics stay raw.
+            double offsetDb = ReceiveDisplayOffsetDb(ReceiveDisplayBaseOffsetDb(_radio.EffectiveBoardKind,
+                _radio.EffectiveOrionMkIIVariant, state, PhysicalReceiveMeterAttenuationDb(0)), state, 0);
+            var calibratedFrame = CalibrateReceiveDisplayFrame(frame, "wideband", "wideband",
+                offsetDb, ref _widebandPanCalibratedBuf, ref _widebandWfCalibratedBuf);
             // Publish the markers snapshot only for frames that pass the
             // ownership checks and actually reach operators, so markers
             // always agree with the rendered trace they overlay.
@@ -3519,14 +3535,15 @@ public partial class DspPipelineService : BackgroundService,
             {
                 lock (_widebandSignalSnapshotLock)
                 {
-                    Array.Copy(_widebandMarkersBuf, _widebandSignalSnapshot, markerCount);
+                    for (int i = 0; i < markerCount; i++)
+                        _widebandSignalSnapshot[i] = CalibrateWidebandSignalMarker(_widebandMarkersBuf[i], offsetDb);
                     _widebandSignalSnapshotCount = markerCount;
                     _widebandSignalSnapshotMs = (long)nowMs;
                     _widebandSignalSnapshotCenterHz = viewport.CenterHz;
                     _widebandSignalSnapshotHzPerPixel = viewport.HzPerPixel;
                 }
             }
-            _hub.Broadcast(frame);
+            _hub.Broadcast(calibratedFrame, frame);
         }
     }
 
@@ -6440,6 +6457,8 @@ public partial class DspPipelineService : BackgroundService,
 
     private void OnRadioStateChanged(StateDto s)
     {
+        ValidateDiversitySnrCapture();
+        ValidateCoherenceInput();
         lock (_engineLock)
         {
         // A queued pre-key snapshot must not retune the TX DUC or restore an
@@ -8394,15 +8413,14 @@ public partial class DspPipelineService : BackgroundService,
         // HasTxAntennaRelays, defers a mid-key relay change to the unkey edge,
         // and routes the operator RX-aux strictly BEFORE the PS coupler OR
         // (the PS-K36 firewall lives in Protocol2Client.SendCmdHighPriority).
-        p2.SetAntennas(
-            (int)snap.TxAntenna + 1,
+        bool hasXvtrTxRelay = BoardCapabilitiesTable.HasXvtrTxRelay(_radio.EffectiveBoardKind, variant);
+        _radio.PushTxAntenna(snap.TxAntenna, antenna => p2.SetAntennas(
+            (int)antenna + 1,
             (int)snap.RxAntenna + 1,
             snap.HasTxAntennaRelays,
             snap.RxAuxInput,
             snap.MkiiBpfRxSelect,
-            BoardCapabilitiesTable.HasXvtrTxRelay(
-                _radio.EffectiveBoardKind,
-                _radio.EffectiveOrionMkIIVariant));
+            hasXvtrTxRelay));
     }
 
     private void OnAudioFrontEndChanged(AudioFrontEndPush a)
@@ -8509,6 +8527,15 @@ public partial class DspPipelineService : BackgroundService,
                 ref _rxPostTxDisplayFramesRemaining,
                 PostTxMuteBlocksForDelayMs(_radio.TxPostTxRxMuteDelayMs));
         _keyed = on;
+        if (on)
+        {
+            Volatile.Read(ref _diversitySnrCapture)?.Capture.Invalidate();
+            Volatile.Write(ref _diversityComparison, null);
+            Interlocked.Increment(ref _diversityTrackingGeneration);
+            Volatile.Write(ref _diversityAutoSelection, null);
+            Volatile.Write(ref _coherenceCapture, null);
+            Volatile.Write(ref _diversityImpulseFit, null);
+        }
         if (!on)
             Volatile.Read(ref _txIngest)?.ReleaseVoiceTailIngress();
         // Do not reuse a pre-TX diagnostic sample after key-up. A new receive
@@ -8701,6 +8728,14 @@ public partial class DspPipelineService : BackgroundService,
         // Measurement-only: record the egress instant for TX-turnaround stats
         // after the IQ has been forwarded, so observation never delays egress.
         _txTurnaround?.OnTxIqEgress();
+        // This callback also runs after P1 writes its IQ ring. The accepted IQ
+        // already includes the pre-key gate and never includes private Preview.
+        if (_keyed && _hub.ListenerTap is { WantsTransmitAudio: true }
+            && _txEgressGate.IsCurrent(revision))
+        {
+            try { Volatile.Read(ref _engine)?.FeedPublicTransmitIq(iqInterleaved); }
+            catch (Exception ex) { LogListenerTransmitAudioFault(ex); }
+        }
     }
 
     internal void SetTxIqTimingExact(bool timingExact)
@@ -9018,6 +9053,15 @@ public partial class DspPipelineService : BackgroundService,
             maxRxDdc = ddcCapacity,
             activeChannels = channels.Count,
             rxPortPacketRates = portRates,
+            diversity = new
+            {
+                enabled = _divEnabled,
+                pairedFrames = Interlocked.Read(ref _divPairedFrames),
+                rx1OnlyFallbackFrames = Interlocked.Read(ref _divRx1OnlyFallbackFrames),
+                protectedAdc0Samples = Interlocked.Read(ref _divProtectedAdc0Samples),
+                impulseMonitoredFrames = Interlocked.Read(ref _divImpulseMonitoredFrames),
+                protectedAdc1Samples = Interlocked.Read(ref _divProtectedAdc1Samples),
+            },
             primaryChannelId = Volatile.Read(ref _channelId),
             secondaryRxChannelIds = secondaryIds,
             channels = channelDtos,
@@ -9249,17 +9293,67 @@ public partial class DspPipelineService : BackgroundService,
     // The source shares RX0's producer-owned lifetime and sample identity.
     // Unpaired or malformed frames pass through raw, never against old IQ.
     private void FeedRx0WithOptionalDiversity(IDspEngine engine, int channel,
-        ReadOnlySpan<double> rx0, ReadOnlySpan<double> source)
+        ReadOnlySpan<double> rx0, ReadOnlySpan<double> source, int sampleRate, uint sequence)
     {
-        if (!_divEnabled || source.IsEmpty || source.Length != rx0.Length)
+        if (!_divEnabled)
         {
+            _divMeterPaired = false;
             engine.FeedIq(channel, rx0);
             return;
         }
-        if (_divCombineBuf.Length < rx0.Length) _divCombineBuf = new double[rx0.Length];
-        var dest = _divCombineBuf.AsSpan(0, rx0.Length);
-        DiversityCombine(rx0, source, _divWeightI, _divWeightQ, dest, _divReferenceRx, _divOutput);
-        engine.FeedIq(channel, dest);
+
+        if (source.IsEmpty || source.Length != rx0.Length)
+        {
+            _divMeterPaired = false;
+            Interlocked.Increment(ref _divRx1OnlyFallbackFrames);
+            if (Volatile.Read(ref _diversityImpulseFit) is { } interrupted)
+            {
+                interrupted.Guard.Reset();
+                interrupted.Session?.Reset();
+            }
+            engine.FeedIq(channel, rx0);
+        }
+        else
+        {
+            _divMeterPaired = true;
+            Interlocked.Increment(ref _divPairedFrames);
+            if (_divCombineBuf.Length < rx0.Length) _divCombineBuf = new double[rx0.Length];
+            var dest = _divCombineBuf.AsSpan(0, rx0.Length);
+            var output = EffectiveDiversityOutput();
+            double weightI = _divWeightI, weightQ = _divWeightQ;
+            int reference = _divReferenceRx;
+            DiversityCombine(rx0, source, weightI, weightQ, dest, reference, output);
+            // Operate only on the listening copy after raw paired IQ capture.
+            if (Volatile.Read(ref _diversityImpulseFit) is { } fit)
+            {
+                if (_keyed || _divOutput != DiversityOutput.Combined || fit.Guard.SampleRate != sampleRate
+                    || Environment.TickCount64 >= fit.EndsAtMs)
+                    Interlocked.CompareExchange(ref _diversityImpulseFit, null, fit);
+                else if (Volatile.Read(ref _diversityComparison) is null && DiversityFitReady())
+                {
+                    var counts = fit.Guard.Process(rx0, source, dest, weightI, weightQ, reference, output);
+                    Interlocked.Increment(ref _divImpulseMonitoredFrames);
+                    if (counts.Adc0 > 0) Interlocked.Add(ref _divProtectedAdc0Samples, counts.Adc0);
+                    if (counts.Adc1 > 0) Interlocked.Add(ref _divProtectedAdc1Samples, counts.Adc1);
+                    if (output == DiversityOutput.Combined && fit.Session is { } session)
+                        session.Process(sequence, rx0, source, dest, counts.Adc0 > 0 || counts.Adc1 > 0);
+                }
+                else
+                {
+                    fit.Guard.Reset();
+                    fit.Session?.Reset();
+                }
+            }
+            engine.FeedIq(channel, dest);
+        }
+
+        long now = Environment.TickCount64;
+        if (now - _divFrameLogMs >= 1000)
+        {
+            _divFrameLogMs = now;
+            _log.LogInformation("dsp.diversity.frames paired={PairedFrames} rx1OnlyFallback={Rx1OnlyFallbackFrames} impulseMonitoredFrames={ImpulseMonitoredFrames} protectedAdc0Samples={ProtectedAdc0Samples} protectedAdc1Samples={ProtectedAdc1Samples}",
+                _divPairedFrames, _divRx1OnlyFallbackFrames, _divImpulseMonitoredFrames, _divProtectedAdc0Samples, _divProtectedAdc1Samples);
+        }
     }
 
     // Complex diversity combine: dest = rx0 + (wI + j·wQ)·src, per IQ pair.
@@ -9437,8 +9531,10 @@ public partial class DspPipelineService : BackgroundService,
             }
             int channel = Volatile.Read(ref _channelId);
             LogRxIqRms(0, frame.InterleavedSamples.Span, ref _rx1IqRmsLogMs);
+            CaptureDiversityCoherence(in frame);
+            CaptureDiversitySnr(in frame);
             FeedRx0WithOptionalDiversity(engine, channel, frame.InterleavedSamples.Span,
-                frame.DiversitySourceSamples.Span);
+                frame.DiversitySourceSamples.Span, frame.SampleRateHz, frame.Sequence);
             // Public Listening virtual receivers: a copy of RX1's DDC IQ, after RX1.
             FeedVirtualReceiversIq(engine, frame.InterleavedSamples.Span);
             RxIqAvailable?.Invoke(0, frame.SampleRateHz, frame.InterleavedSamples);
@@ -9923,6 +10019,42 @@ public partial class DspPipelineService : BackgroundService,
         bool txMonitorMeterOnly,
         bool rxAudioMuted) =>
         externalRxCount > 0 && !txMonitorMeterOnly && !rxAudioMuted;
+
+    private long _listenerTransmitAudioFailures;
+
+    internal bool IsPublicTransmitEgressActive => _keyed && _txEgressGate.CommittedRevision > 0;
+
+    private void LogListenerTransmitAudioFault(Exception ex)
+    {
+        long failures = Interlocked.Increment(ref _listenerTransmitAudioFailures);
+        if (failures == 1 || failures % 1000 == 0)
+            _log.LogWarning(ex, "public-listen: transmit audio tap failed ({Failures} total)", failures);
+    }
+
+    private void PublishListenerTransmitAudio(IDspEngine engine, Span<float> audioBuffer)
+    {
+        try
+        {
+            var listener = _hub.ListenerTap;
+            bool demand = listener is { WantsTransmitAudio: true };
+            engine.SetPublicTransmitMonitorDemand(demand);
+            if (!demand) return;
+
+            // Read even on receive to discard late output from the completed over.
+            long keyGeneration = Interlocked.Read(ref _txSpectrumKeyGeneration);
+            long egressRevision = _txEgressGate.CommittedRevision;
+            bool keyed = _keyed && egressRevision > 0;
+            if (keyed) listener!.NoteTransmitAudioReady();
+            int count = engine.ReadPublicTransmitAudio(audioBuffer);
+            if (keyed && count > 0 && _keyed
+                && Interlocked.Read(ref _txSpectrumKeyGeneration) == keyGeneration
+                && _txEgressGate.IsCurrent(egressRevision))
+            {
+                listener!.OfferTransmitAudio(audioBuffer[..count], AudioOutputRateHz);
+            }
+        }
+        catch (Exception ex) { LogListenerTransmitAudioFault(ex); }
+    }
 
     private bool Tick(float[] panBuf, float[] wfBuf, float[] audioBuf, bool displayOnly = false)
     {
@@ -10413,7 +10545,12 @@ public partial class DspPipelineService : BackgroundService,
                 rxDisplayChannel,
                 Volatile.Read(ref _widebandDetailChannelId));
             if (flags != DisplayBodyFlags.None && displaySourceCurrent)
-                _hub.Broadcast(frame);
+            {
+                double offsetDb = ReceiveDisplayOffsetDb(ReceiveDisplayBaseOffsetDb(state, 0, useWidebandDetail), state, 0);
+                var calibratedFrame = CalibrateReceiveDisplayFrame(frame, panSource, wfSource,
+                    offsetDb, ref _rxPanCalibratedBuf, ref _rxWfCalibratedBuf);
+                _hub.Broadcast(calibratedFrame, frame);
+            }
 
             // Secondary receivers (RX2..RXn): each open secondary broadcasts its
             // own DisplayFrame (RxId = receiver index) stamped with its DDC centre
@@ -10471,7 +10608,12 @@ public partial class DspPipelineService : BackgroundService,
                         PanDb: secPanBins,
                         WfDb: secWfBins);
                     if (secFlags != DisplayBodyFlags.None)
-                        _hub.Broadcast(secFrame);
+                    {
+                        double offsetDb = ReceiveDisplayOffsetDb(ReceiveDisplayBaseOffsetDb(state, ri), state, ri);
+                        var calibratedFrame = CalibrateReceiveDisplayFrame(secFrame, "rx", "rx",
+                            offsetDb, ref _rxPanCalibratedBuf, ref _rxWfCalibratedBuf);
+                        _hub.Broadcast(calibratedFrame, secFrame);
+                    }
                 }
             }
 
@@ -10509,6 +10651,8 @@ public partial class DspPipelineService : BackgroundService,
 
         if (displayOnly)
             return true;
+
+        PublishListenerTransmitAudio(engine, audioBuf);
 
         // Silent/muted receive paths skip the monitor mixer while its ring is
         // empty. Observe idle here as well so the next clip gets its own
@@ -11206,11 +11350,7 @@ public partial class DspPipelineService : BackgroundService,
             double transverterMeterCorrectionDb =
                 _radio.TransverterMeterCorrectionDb(state.VfoHz);
             double operatorSMeterOffsetDb = OperatorSMeterOffsetDb();
-            double baseRxCalOffsetDb = RadioCalibrations.RxMeterOffsetDb(
-                _radio.EffectiveBoardKind,
-                _radio.EffectiveOrionMkIIVariant)
-                + transverterMeterCorrectionDb
-                + (_p2Client is not null ? PhysicalReceiveMeterAttenuationDb(ActualPrimaryReceiveAdcSource()) : RxAttenuatorMeterOffsetDb(state));
+            double baseRxCalOffsetDb = ReceiveDisplayBaseOffsetDb(state, 0) + transverterMeterCorrectionDb;
             double rxCalOffsetDb = AddOperatorSMeterOffset(
                 baseRxCalOffsetDb,
                 operatorSMeterOffsetDb);
@@ -11243,9 +11383,11 @@ public partial class DspPipelineService : BackgroundService,
             // rather than with a level measured from the IF copy. The operator S-meter offset still applies on top.
             bool haveExternalLevel = _radio.TryGetExternalRxLevelDbm(out double externalDbm);
             if (haveExternalLevel) dbm = externalDbm + operatorSMeterOffsetDb;
-            _hub.Broadcast(new RxMeterFrame((float)dbm));
-            NotePublicOperatorDbm(dbm);
-            RxMeterUpdated?.Invoke(channel, dbm);
+            double correction = haveExternalLevel ? 0 : DiversityMeterCorrectionDb();
+            double displayedDbm = ApplyRxMeterCalibration(dbm, correction);
+            _hub.Broadcast(new RxMeterFrame((float)displayedDbm));
+            NotePublicOperatorDbm(displayedDbm);
+            RxMeterUpdated?.Invoke(channel, displayedDbm);
 
             // Additive 0x19 broadcast (RxMetersV2Frame). Carries the full
             // set of WDSP RXA stage readings so the configurable Meters
@@ -11277,18 +11419,24 @@ public partial class DspPipelineService : BackgroundService,
                 }
             }
             _radio.HandleRxMetersForAutoAgc(dbm, spectrumFloorDbm, v2.AdcPk, v2.AgcGain, Environment.TickCount64);
+            var displayMeters = correction == 0 ? v2 : v2 with
+            {
+                SignalPk = ApplyRxMeterCalibration(v2.SignalPk, (float)correction),
+                SignalAv = ApplyRxMeterCalibration(v2.SignalAv, (float)correction),
+                SignalMaxBin = ApplyRxMeterCalibration(v2.SignalMaxBin, (float)correction),
+            };
             lock (_rxMeterDiagLock)
             {
                 _diagRxMetersValid = true;
                 _diagRxMetersMs = (long)nowMs;
                 _diagRxMetersChannelId = channel;
-                _diagRxDbm = dbm;
+                _diagRxDbm = displayedDbm;
                 _diagRxScalarSignalAvailable = RxScalarSignalAvailable(rawDbm, rxAudioRmsForMeter);
                 _diagRxReceiveEligible = DiagnosticReceiveEligible && !suppressRxAudioForTx;
-                _diagRxMeters = v2;
+                _diagRxMeters = displayMeters;
             }
-            _hub.Broadcast(v2);
-            RxMetersV2Updated?.Invoke(channel, v2);
+            _hub.Broadcast(displayMeters);
+            RxMetersV2Updated?.Invoke(channel, displayMeters);
 
             // Per-receiver S-meter (#1664). Everything above reads only the
             // primary WDSP channel, so the UI S-meter always tracked RX1 no
@@ -11305,11 +11453,8 @@ public partial class DspPipelineService : BackgroundService,
                 int secChan = Volatile.Read(ref _secondaryRx[ri].ChannelId);
                 if (secChan < 0) continue;
                 var (_, secVfoHz, _, _, _) = SecondaryRxParams(state, ri);
-                double secBaseCalOffsetDb = RadioCalibrations.RxMeterOffsetDb(
-                    _radio.EffectiveBoardKind,
-                    _radio.EffectiveOrionMkIIVariant)
-                    + _radio.TransverterMeterCorrectionDb(secVfoHz)
-                    + PhysicalReceiveMeterAttenuationDb(ReceiverAdcSource(state, ri));
+                double secBaseCalOffsetDb = ReceiveDisplayBaseOffsetDb(state, ri)
+                    + _radio.TransverterMeterCorrectionDb(secVfoHz);
                 double secCalOffsetDb = AddOperatorSMeterOffset(
                     secBaseCalOffsetDb,
                     operatorSMeterOffsetDb);
@@ -11448,15 +11593,12 @@ public partial class DspPipelineService : BackgroundService,
         long? receiverVfoHz = Protocol3MeterReceiverVfoHz(state, channel);
         byte? receiverAdcSource = Protocol3MeterReceiverAdcSource(state, channel);
         double operatorSMeterOffsetDb = OperatorSMeterOffsetDb();
-        double baseRxCalOffsetDb = RadioCalibrations.RxMeterOffsetDb(
+        double baseRxCalOffsetDb = ReceiveDisplayBaseOffsetDb(
             _radio.EffectiveBoardKind,
-            _radio.EffectiveOrionMkIIVariant)
-            + (receiverVfoHz is long vfoHz
-                ? _radio.TransverterMeterCorrectionDb(vfoHz)
-                : 0.0)
-            + (receiverAdcSource is byte adcSource
-                ? RxAttenuatorMeterOffsetDb(state, adcSource)
-                : 0.0);
+            _radio.EffectiveOrionMkIIVariant,
+            state,
+            receiverAdcSource is byte adcSource ? RxAttenuatorMeterOffsetDb(state, adcSource) : 0.0)
+            + (receiverVfoHz is long vfoHz ? _radio.TransverterMeterCorrectionDb(vfoHz) : 0.0);
         double rxCalOffsetDb = AddOperatorSMeterOffset(
             baseRxCalOffsetDb,
             operatorSMeterOffsetDb);

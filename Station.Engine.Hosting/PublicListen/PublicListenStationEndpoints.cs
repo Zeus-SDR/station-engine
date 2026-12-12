@@ -229,6 +229,31 @@ public static class PublicListenStationEndpoints
     {
         ArgumentNullException.ThrowIfNull(endpoints);
 
+        endpoints.MapPost($"{RoutePrefix}/tx-audio/attach", async (HttpContext context) =>
+        {
+            if (!IsTrustedServiceRequest(context)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            var port = context.RequestServices.GetService<ProductPluginAudioPort>();
+            if (port is null) return Results.NotFound();
+            var request = await ReadBodyAsync<ProductPluginInjectionAttachRequest>(context).ConfigureAwait(false);
+            if (request is null) return Results.BadRequest(new { error = "invalid attachment request" });
+            return port.TryCreatePublicListenerInjectionAttachment(request, out var response, out var error)
+                ? Results.Ok(response)
+                : Results.Conflict(new { error });
+        });
+
+        endpoints.MapPost($"{RoutePrefix}/tx-audio/release", async (HttpContext context) =>
+        {
+            if (!IsTrustedServiceRequest(context)) return Results.StatusCode(StatusCodes.Status403Forbidden);
+            var port = context.RequestServices.GetService<ProductPluginAudioPort>();
+            var tx = context.RequestServices.GetService<TxService>();
+            if (port is null || tx is null) return Results.NotFound();
+            var request = await ReadBodyAsync<ProductPluginKeyRequest>(context).ConfigureAwait(false);
+            if (request is null) return Results.BadRequest(new { error = "invalid release request" });
+            return port.TryReleasePublicListenerKey(request, tx, out var error)
+                ? Results.Ok()
+                : Results.Conflict(new { error });
+        });
+
         endpoints.MapGet($"{RoutePrefix}/runtime", (HttpContext context) =>
             IsTrustedServiceRequest(context)
                 ? Results.Ok(new { executablePath = Environment.ProcessPath, assemblyPath = System.Reflection.Assembly.GetEntryAssembly()?.Location })

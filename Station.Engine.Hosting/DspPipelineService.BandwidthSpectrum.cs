@@ -62,7 +62,9 @@ public partial class DspPipelineService
                 || !info.IsValid) continue;
             cache.Publish(context, _bandwidthScratch.AsSpan(0, info.PixelCount), info.SampleRateHz,
                 info.Generation, context.Center, now, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-                tx ? Volatile.Read(ref _txDisplayCalOffsetDb) : 0.0);
+                tx ? Volatile.Read(ref _txDisplayCalOffsetDb)
+                    : ReceiveDisplayOffsetDb(ReceiveDisplayBaseOffsetDb(state, receiver), state, receiver),
+                receive: !tx);
         }
     }
 }

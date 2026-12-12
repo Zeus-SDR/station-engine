@@ -63,6 +63,7 @@ internal static class EnginePrefsDbMigration
         [
             "am_broadcast_settings",
             "antenna_bands",
+            "antenna_options",
             "audio_device_settings",
             "audio_frontend",
             "band_memory",

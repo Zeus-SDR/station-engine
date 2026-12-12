@@ -618,9 +618,20 @@ public partial class DspPipelineService
     internal static double CalibrateListenerSignalDbm(double raw, double boardOffsetDb, double effectiveAttenuationDb) =>
         double.IsFinite(raw) && raw > -399.0 ? raw + boardOffsetDb + Math.Clamp(effectiveAttenuationDb, 0, 31) : double.NaN;
 
-    private byte ActualPrimaryReceiveAdcSource() => _p2Client?.ReceiveFilters?.Banks
-        .FirstOrDefault(b => b.Demands.Any(d => d.Role == "primary"))?.PhysicalAdcSource
-        ?? PrimaryReceiverAdcSource(_radio.Snapshot());
+    // Virtual receivers have no state snapshot; only read one for their fallback.
+    private byte ActualPrimaryReceiveAdcSource(StateDto? state = null)
+    {
+        if (_p2Client?.ReceiveFilters is { } filters)
+        {
+            for (int i = 0; i < filters.Banks.Count; i++)
+            {
+                var bank = filters.Banks[i];
+                for (int j = 0; j < bank.Demands.Count; j++)
+                    if (bank.Demands[j].Role == "primary") return bank.PhysicalAdcSource;
+            }
+        }
+        return PrimaryReceiverAdcSource(state ?? _radio.Snapshot());
+    }
 
     private void ClearGuestMeter(int slot, GuestRx guest) =>
         _guestPool.PublishSignalDbm(slot, guest.Generation, double.NaN);

@@ -10,6 +10,7 @@ using Zeus.Contracts;
 namespace Zeus.Server;
 
 public delegate void ProductPluginTxAudioSink(ReadOnlySpan<float> block48k);
+internal delegate void PublicListenerTxAudioSink(ReadOnlySpan<float> block48k, MicBlockValidity validity);
 public delegate bool ProductPluginMonitorAudioSink(ReadOnlySpan<float> block48k);
 
 /// <summary>
@@ -20,11 +21,13 @@ public delegate bool ProductPluginMonitorAudioSink(ReadOnlySpan<float> block48k)
 /// </summary>
 public sealed class ProductPluginAudioPort : IDisposable
 {
+    internal const string PublicListenerIdentity = "public-listener";
     internal static readonly TimeSpan PendingLeaseLifetime = TimeSpan.FromSeconds(5);
     private static readonly long BlockTicks =
         Stopwatch.Frequency * AudioRingProtocol.BlockPeriodMilliseconds / 1000L;
     private static readonly TimeSpan LeasePumpPeriod = TimeSpan.FromMilliseconds(2);
     private static readonly TimeSpan LeaseHeartbeatPeriod = TimeSpan.FromMilliseconds(100);
+    private static readonly long PublicListenerKeyLimitTicks = 60 * Stopwatch.Frequency;
     // How many consecutive delivery boundaries a keyed TX session may miss
     // before the port treats the producer as dead and revokes it. One missed
     // block is almost always scheduler jitter on a loaded machine, not a dead
@@ -50,6 +53,9 @@ public sealed class ProductPluginAudioPort : IDisposable
     private InjectionSession? _txInjection;
     private InjectionSession? _keyedSession;
     private ProductPluginTxAudioSink? _txSink;
+    private PublicListenerTxAudioSink? _publicListenerTxSink;
+    private long _publicListenerAudioGeneration;
+    private readonly Func<long, long, bool> _publicListenerAudioIsCurrent;
     private ProductPluginMonitorAudioSink? _monitorSink;
     private Action<bool>? _txActiveSink;
     private Func<long, bool, bool>? _txSpeechBypassSink;
@@ -67,6 +73,8 @@ public sealed class ProductPluginAudioPort : IDisposable
     public ProductPluginAudioPort(ILogger<ProductPluginAudioPort> log)
     {
         _log = log;
+        _publicListenerAudioIsCurrent = (generation, _) =>
+            generation == Volatile.Read(ref _publicListenerAudioGeneration);
     }
 
     public ProductPluginAudioSnapshot Snapshot
@@ -89,6 +97,9 @@ public sealed class ProductPluginAudioPort : IDisposable
 
     public void ConfigureTxSink(ProductPluginTxAudioSink? sink) =>
         Interlocked.Exchange(ref _txSink, sink);
+
+    internal void ConfigurePublicListenerTxSink(PublicListenerTxAudioSink? sink) =>
+        Volatile.Write(ref _publicListenerTxSink, sink);
 
     public void ConfigureLocalMonitorSink(ProductPluginMonitorAudioSink? sink) =>
         Interlocked.Exchange(ref _monitorSink, sink);
@@ -180,6 +191,34 @@ public sealed class ProductPluginAudioPort : IDisposable
     public bool TryCreateInjectionAttachment(
         ProductPluginInjectionAttachRequest request,
         out ProductPluginAudioAttachResponse? response,
+        out string? error) =>
+        TryCreateInjectionAttachment(request, publicListener: false, out response, out error);
+
+    internal bool TryCreatePublicListenerInjectionAttachment(
+        ProductPluginInjectionAttachRequest request,
+        out ProductPluginAudioAttachResponse? response,
+        out string? error)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Destination != "tx" || request.Name != PublicListenerIdentity)
+        {
+            response = null;
+            error = "public listener injection requires the public-listener identity and tx destination";
+            return false;
+        }
+        return TryCreateInjectionAttachment(request with
+        {
+            BypassSpeechProcessing = false,
+            ReplayLastBlockOnUnderflow = false,
+            DriveCapPct = null,
+            TxChannelConstraint = null,
+        }, publicListener: true, out response, out error);
+    }
+
+    private bool TryCreateInjectionAttachment(
+        ProductPluginInjectionAttachRequest request,
+        bool publicListener,
+        out ProductPluginAudioAttachResponse? response,
         out string? error)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -231,7 +270,7 @@ public sealed class ProductPluginAudioPort : IDisposable
                 request.BypassSpeechProcessing,
                 request.ReplayLastBlockOnUnderflow,
                 request.DriveCapPct,
-                request.TxChannelConstraint);
+                request.TxChannelConstraint, publicListener);
             AddPendingLocked(session);
             if (destination == ProductPluginInjectionDestination.LocalMonitor)
                 Volatile.Write(ref _localMonitorInjection, session);
@@ -244,10 +283,56 @@ public sealed class ProductPluginAudioPort : IDisposable
                     session.BypassSpeechProcessing,
                     session.ReplayLastBlockOnUnderflow,
                     session.DriveCapPct,
-                    session.TxChannelConstraint));
+                    session.TxChannelConstraint), PublicListener: publicListener);
             error = null;
             return true;
         }
+    }
+
+    internal bool TryActivateInProcessPublicListenerLease(string leaseId, CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(leaseId, out var candidate)
+                || candidate is not InjectionSession { PublicListener: true } session
+                || !TryActivateLease(leaseId, out _)) return false;
+
+            _ = PumpInProcessPublicListenerLeaseAsync(session, cancellationToken);
+            return true;
+        }
+    }
+
+    private async Task PumpInProcessPublicListenerLeaseAsync(
+        InjectionSession session, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!session.IsRevoked && !cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(LeasePumpPeriod, cancellationToken).ConfigureAwait(false);
+                if (!session.IsRevoked) PumpInjection(session, force: false);
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+        finally
+        {
+            Detach(session, "public listener lease ended");
+        }
+    }
+
+    internal bool IsPublicListenerLeaseAlive(string leaseId)
+    {
+        lock (_gate)
+            return TryGetLeasedInjectionLocked(leaseId, out var session)
+                && session.PublicListener && !session.IsRevoked;
+    }
+
+    internal void CloseInProcessPublicListenerLease(string leaseId)
+    {
+        Session? session;
+        lock (_gate) _sessions.TryGetValue(leaseId, out session);
+        if (session is InjectionSession { PublicListener: true })
+            Detach(session, "public listener lease closed");
     }
 
     public async Task HoldLeaseAsync(string leaseId, HttpContext context)
@@ -345,6 +430,12 @@ public sealed class ProductPluginAudioPort : IDisposable
                 error = "injection lease was not found";
                 return false;
             }
+            if (session.PublicListener && request.PluginId != PublicListenerIdentity)
+            {
+                response = CurrentStateLocked();
+                error = "only the public-listener identity may arm this lease";
+                return false;
+            }
             if (!ValidatePluginId(request.PluginId, out error))
             {
                 response = CurrentStateLocked();
@@ -353,10 +444,10 @@ public sealed class ProductPluginAudioPort : IDisposable
 
             if (request.Armed)
             {
-                if (session.IsRevoked && session.TxChannelConstraint is not null)
+                if (session.IsRevoked && (session.PublicListener || session.TxChannelConstraint is not null))
                 {
                     response = CurrentStateLocked();
-                    error = "the fixed-channel lease was revoked; attach a new lease before transmitting again";
+                    error = "the lease was revoked; attach a new lease before transmitting again";
                     return false;
                 }
                 if (session.Armed && !string.Equals(session.PluginId, request.PluginId, StringComparison.Ordinal))
@@ -431,6 +522,7 @@ public sealed class ProductPluginAudioPort : IDisposable
                 return false;
             }
 
+            if (session.PublicListener) DrainPublicListenerAudio(session);
             SubscribeToTxLocked(tx);
             _keyedSession = session;
             session.Keyed = true;
@@ -475,8 +567,10 @@ public sealed class ProductPluginAudioPort : IDisposable
                         return;
                     }
 
-                    moxGranted = tx.TrySetProductPluginMox(generation, out requestError, session.TxChannelConstraint)
-                        && tx.MoxOwner == MoxSource.ProductPlugin;
+                    moxGranted = session.PublicListener
+                        ? tx.TrySetPublicListenerMox(session.LeaseId, generation, out requestError)
+                        : tx.TrySetProductPluginMox(generation, out requestError, session.TxChannelConstraint)
+                          && tx.MoxOwner == MoxSource.ProductPlugin;
                     if (!moxGranted)
                         requestError ??= "the transmit safety interlock refused the product key";
                 },
@@ -507,7 +601,14 @@ public sealed class ProductPluginAudioPort : IDisposable
             {
                 // Key-up can take longer than an audio block. Start the first
                 // producer deadline only after the radio has accepted the key.
-                session.NextDeliveryTicks = Stopwatch.GetTimestamp() + BlockTicks;
+                long now = Stopwatch.GetTimestamp();
+                session.NextDeliveryTicks = now + BlockTicks;
+                if (session.PublicListener)
+                {
+                    session.PublicListenerKeyDeadline = now + PublicListenerKeyLimitTicks;
+                    NotifyTxActive(true);
+                    Volatile.Write(ref _publicListenerAudioGeneration, generation);
+                }
                 session.KeyAdmissionPending = false;
             }
             if (!granted
@@ -527,9 +628,27 @@ public sealed class ProductPluginAudioPort : IDisposable
             return false;
         }
 
-        NotifyTxActive(true);
+        if (!session.PublicListener) NotifyTxActive(true);
         error = null;
         return true;
+    }
+
+    internal bool TryReleasePublicListenerKey(ProductPluginKeyRequest request, TxService tx, out string? error)
+    {
+        if (request.PluginId != PublicListenerIdentity || !RemoteTxLease.IsValid(request.LeaseId))
+        {
+            error = "invalid public listener lease";
+            return false;
+        }
+
+        Session? session;
+        lock (_gate) _sessions.TryGetValue(request.LeaseId, out session);
+        if (session is InjectionSession { PublicListener: true })
+            Detach(session, "public listener released PTT");
+        // An interlock or local takeover may already have cleared the ring lease.
+        // Confirm against TX ownership under the same engine transition lock as
+        // keying, even when the port no longer believes the listener is keyed.
+        return tx.ConfirmPublicListenerRelease(request.LeaseId, out error);
     }
 
     public bool TryReleaseKey(
@@ -728,6 +847,8 @@ public sealed class ProductPluginAudioPort : IDisposable
 
             bool armed;
             bool keyed;
+            long keyGeneration;
+            long publicListenerKeyDeadline;
             lock (_gate)
             {
                 if (!_sessions.TryGetValue(session.LeaseId, out var current)
@@ -737,6 +858,14 @@ public sealed class ProductPluginAudioPort : IDisposable
                 armed = session.Armed;
                 keyed = ReferenceEquals(_keyedSession, session) && session.Keyed;
                 if (keyed && session.KeyAdmissionPending) return;
+                keyGeneration = session.KeyGeneration;
+                publicListenerKeyDeadline = session.PublicListenerKeyDeadline;
+            }
+            var now = nowTicks ?? Stopwatch.GetTimestamp();
+            if (keyed && session.PublicListener && now >= publicListenerKeyDeadline)
+            {
+                RevokeSession(session, "public listener hold limit", keyGeneration);
+                return;
             }
 
             // Frames written while the destination is not eligible are
@@ -744,7 +873,7 @@ public sealed class ProductPluginAudioPort : IDisposable
             if (session.Destination == ProductPluginInjectionDestination.Tx
                 && (!armed || !keyed))
             {
-                if (session.Owner.TryReadOutput(session.Scratch, out _, out _))
+                if (TryReadInjection(session, session.Scratch, out _, out _))
                     Interlocked.Increment(ref _droppedInjectionBlocks);
                 session.HasPendingBlock = false;
                 return;
@@ -756,8 +885,7 @@ public sealed class ProductPluginAudioPort : IDisposable
             // underflow, while a genuinely missing block still dekeys at the
             // next audio boundary with no held-last sample.
             if (!session.HasPendingBlock
-                && session.Owner.TryReadOutput(
-                    session.Scratch, out var sequence, out var count))
+                && TryReadInjection(session, session.Scratch, out var sequence, out var count))
             {
                 if (count != AudioRingProtocol.NominalSamplesPerBlock
                     || (session.ExpectedSequence != 0 && sequence != session.ExpectedSequence + 1)
@@ -772,7 +900,6 @@ public sealed class ProductPluginAudioPort : IDisposable
                 session.HasPendingBlock = true;
             }
 
-            var now = nowTicks ?? Stopwatch.GetTimestamp();
             var delivery = Volatile.Read(ref session.NextDeliveryTicks);
             if (!force && now < delivery) return;
             if (!session.HasPendingBlock)
@@ -783,7 +910,7 @@ public sealed class ProductPluginAudioPort : IDisposable
                     Volatile.Write(ref session.NextDeliveryTicks, 0);
                     return;
                 }
-                if (!session.ReplayLastBlockOnUnderflow)
+                if (!session.PublicListener && !session.ReplayLastBlockOnUnderflow)
                 {
                     RevokeSession(session, "tx injection underflow (replay disabled)");
                     return;
@@ -801,19 +928,14 @@ public sealed class ProductPluginAudioPort : IDisposable
                 // a keyed GFSK source then holds constant envelope instead of
                 // taking an amplitude crash mid-over, and the delivery grid
                 // advances so a recovering producer lands back on cadence.
-                var underflowSink = Volatile.Read(ref _txSink);
-                if (underflowSink is null)
-                {
-                    RevokeSession(session, "tx injection sink unavailable");
-                    return;
-                }
-                if (underflows == 1)
+                if (!session.PublicListener && underflows == 1)
                     _log.LogWarning(
                         "product-plugin injection underflow tolerated session={SessionId} " +
                         "(holding the last block; revoking after {Cap} consecutive misses)",
                         session.Owner.Endpoint.SessionId, MaxToleratedUnderflowBlocks);
-                var lastDelivered = session.LastDeliveredBlock;
-                underflowSink(lastDelivered ?? UnderflowSilenceBlock);
+                if (!DeliverTransmitBlock(session, keyGeneration,
+                    session.PublicListener ? UnderflowSilenceBlock : session.LastDeliveredBlock ?? UnderflowSilenceBlock))
+                    return;
                 var recoveredDelivery = delivery > 0 ? delivery + BlockTicks : now + BlockTicks;
                 if (recoveredDelivery <= now) recoveredDelivery = now + BlockTicks;
                 Volatile.Write(ref session.NextDeliveryTicks, recoveredDelivery);
@@ -828,7 +950,7 @@ public sealed class ProductPluginAudioPort : IDisposable
                     && session.IsLeased;
                 var stillEligible = session.Armed
                     && ReferenceEquals(_keyedSession, session)
-                    && session.Keyed;
+                    && session.Keyed && session.KeyGeneration == keyGeneration;
                 if (session.Destination == ProductPluginInjectionDestination.LocalMonitor)
                     stillEligible = true;
                 if (!stillLeased || !stillEligible)
@@ -860,14 +982,8 @@ public sealed class ProductPluginAudioPort : IDisposable
 
             if (session.Destination == ProductPluginInjectionDestination.Tx)
             {
-                var sink = Volatile.Read(ref _txSink);
-                if (sink is null)
-                {
-                    Interlocked.Increment(ref _droppedInjectionBlocks);
-                    RevokeSession(session, "tx injection sink unavailable");
-                    return;
-                }
-                sink(session.Scratch.AsSpan(0, pendingCount));
+                if (!DeliverTransmitBlock(session, keyGeneration, session.Scratch.AsSpan(0, pendingCount))
+                    || session.PublicListener) return;
                 // Keep the last real block for tolerated-miss replay. The
                 // buffer is allocated once per session (never per block) so
                 // the delivery path stays allocation-free.
@@ -900,19 +1016,61 @@ public sealed class ProductPluginAudioPort : IDisposable
             RevokedDrainEnteredForTest?.Invoke();
             for (var i = 0;
                  i < AudioRingProtocol.SlotCount
-                     && session.Owner.TryReadOutput(session.Scratch, out _, out _);
+                     && TryReadInjection(session, session.Scratch, out _, out _);
                  i++)
                 Interlocked.Increment(ref _droppedInjectionBlocks);
         }
     }
 
-    private void RevokeSession(InjectionSession session, string reason)
+    private static bool TryReadInjection(
+        InjectionSession session, Span<float> scratch, out long sequence, out int count)
+    {
+        if (!session.PublicListener)
+            return session.Owner.TryReadOutput(scratch, out sequence, out count);
+        lock (session.OutputReadGate)
+            return session.Owner.TryReadOutput(scratch, out sequence, out count);
+    }
+
+    private void DrainPublicListenerAudio(InjectionSession session)
+    {
+        Span<float> discard = stackalloc float[AudioRingProtocol.MaxSamplesPerBlock];
+        lock (session.OutputReadGate)
+        {
+            for (int i = 0; i < AudioRingProtocol.SlotCount && session.Owner.TryReadOutput(discard, out _, out _); i++)
+                Interlocked.Increment(ref _droppedInjectionBlocks);
+        }
+    }
+
+    private bool DeliverTransmitBlock(InjectionSession session, long generation, ReadOnlySpan<float> samples)
+    {
+        if (session.PublicListener)
+        {
+            var publicSink = Volatile.Read(ref _publicListenerTxSink);
+            if (publicSink is not null)
+            {
+                var validity = new MicBlockValidity(_publicListenerAudioIsCurrent, generation, 0);
+                if (validity.IsCurrent) publicSink(samples, validity);
+                return true;
+            }
+        }
+        else if (Volatile.Read(ref _txSink) is { } sink)
+        {
+            sink(samples);
+            return true;
+        }
+        Interlocked.Increment(ref _droppedInjectionBlocks);
+        RevokeSession(session, "tx injection sink unavailable", generation);
+        return false;
+    }
+
+    private void RevokeSession(InjectionSession session, string reason, long? generation = null)
     {
         KeyRelease? release;
         lock (_gate)
         {
             if (!_sessions.TryGetValue(session.LeaseId, out var current)
-                || !ReferenceEquals(current, session)) return;
+                || !ReferenceEquals(current, session)
+                || (generation is long expected && session.KeyGeneration != expected)) return;
             release = ClearKeyAndArmLocked(session);
             session.Revoke();
         }
@@ -1067,7 +1225,7 @@ public sealed class ProductPluginAudioPort : IDisposable
 
     private KeyRelease? ClearInterruptedKeyLocked(InjectionSession session)
     {
-        if (session.TxChannelConstraint is null)
+        if (!session.PublicListener && session.TxChannelConstraint is null)
             return ClearKeyLocked(session, disarm: false);
         // Fixed-channel packets cannot resume after an interlock or another
         // source interrupts RF. End liveness so the producer detects truncation.
@@ -1094,6 +1252,8 @@ public sealed class ProductPluginAudioPort : IDisposable
             return null;
         }
         _keyedSession = null;
+        if (session.PublicListener)
+            Volatile.Write(ref _publicListenerAudioGeneration, 0);
         session.Keyed = false;
         return _subscribedTx is null
             ? null
@@ -1287,7 +1447,7 @@ public sealed class ProductPluginAudioPort : IDisposable
         bool bypassSpeechProcessing,
         bool replayLastBlockOnUnderflow,
         int? driveCapPct,
-        ProductPluginTxChannelConstraint? txChannelConstraint) : Session(leaseId, name, version, owner)
+        ProductPluginTxChannelConstraint? txChannelConstraint, bool publicListener) : Session(leaseId, name, version, owner)
     {
         public override string Kind => Destination == ProductPluginInjectionDestination.Tx
             ? "tx" : "local-monitor";
@@ -1295,6 +1455,9 @@ public sealed class ProductPluginAudioPort : IDisposable
         public bool BypassSpeechProcessing { get; } = bypassSpeechProcessing;
         public bool ReplayLastBlockOnUnderflow { get; } = replayLastBlockOnUnderflow;
         public int? DriveCapPct { get; } = driveCapPct;
+        public bool PublicListener { get; } = publicListener;
+        public object OutputReadGate { get; } = new();
+        public long PublicListenerKeyDeadline;
         public ProductPluginTxChannelConstraint? TxChannelConstraint { get; } = txChannelConstraint;
         public float[] Scratch { get; } = new float[AudioRingProtocol.MaxSamplesPerBlock];
         public string? PluginId;
@@ -1369,7 +1532,9 @@ public sealed record ProductPluginAudioAttachResponse(
     string LeaseId,
     AudioRingEndpoint Ring,
     ProductPluginAppliedInjectionOptions? AppliedInjectionOptions = null,
-    string? AppliedTap = null);
+    string? AppliedTap = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    bool PublicListener = false);
 
 public sealed record ProductPluginArmRequest(string LeaseId, string PluginId, bool Armed);
 

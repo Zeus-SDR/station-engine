@@ -242,7 +242,8 @@ public sealed class PublicListenFeedSocketHub
         demand = ListenerFeedDemandFlags.None;
         if (message.Length != 2 || message[0] != (byte)MsgType.ListenerFeedDemand) return false;
         demand = (ListenerFeedDemandFlags)message[1]
-            & (ListenerFeedDemandFlags.OperatorView | ListenerFeedDemandFlags.ListenAlong | ListenerFeedDemandFlags.Wideband);
+            & (ListenerFeedDemandFlags.OperatorView | ListenerFeedDemandFlags.ListenAlong | ListenerFeedDemandFlags.Wideband
+            | ListenerFeedDemandFlags.TransmitAudio);
         return true;
     }
 

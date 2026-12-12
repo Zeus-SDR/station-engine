@@ -654,6 +654,15 @@ public interface IDspEngine : IDisposable
     /// audio for the RX AudioFrame. Reflects the toggle, not whether the
     /// monitor channel is fully spun up. Synthetic returns false.</summary>
     bool IsTxMonitorOn { get; }
+
+    /// <summary>Prepare the demodulator for a copy of transmitted IQ.</summary>
+    void SetPublicTransmitMonitorDemand(bool demand) { }
+
+    /// <summary>Copy IQ from TX egress into the public monitor demodulator.</summary>
+    void FeedPublicTransmitIq(ReadOnlySpan<float> iqInterleaved) { }
+
+    /// <summary>Drain the public monitor's mono 48 kHz audio.</summary>
+    int ReadPublicTransmitAudio(Span<float> output) => 0;
 }
 
 /// <summary>Engine-side FM readouts; see <see cref="IDspEngine.GetFmDspStatus"/>.</summary>

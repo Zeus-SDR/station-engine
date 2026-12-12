@@ -266,16 +266,17 @@ public sealed class ProductAudioRingPort : IProductTxAudioPort, IDisposable
     /// </summary>
     public bool TryGetActiveProductEndpoint(out int port)
     {
+        var endpoint = ActiveProductEndpoint();
+        port = endpoint?.Port ?? 0;
+        return endpoint.HasValue;
+    }
+
+    // A replacement process can reuse a port while a feature check is in flight.
+    internal (int Port, string Session)? ActiveProductEndpoint()
+    {
         lock (_gate)
-        {
-            if (_session is { IsLeased: true, HttpPort: int advertisedPort })
-            {
-                port = advertisedPort;
-                return true;
-            }
-        }
-        port = 0;
-        return false;
+            return _session is { IsLeased: true, HttpPort: int port } current
+                ? (port, current.Owner.Endpoint.SessionId) : null;
     }
 
     public async Task HoldLeaseAsync(string leaseId, HttpContext context)

@@ -846,6 +846,7 @@ public sealed class TxAudioIngest : IDisposable
                productPluginAudio: productPluginAudio,
                cwId: cwId)
     {
+        _isPublicListenerTransmitReserved = () => tx.IsPublicListenerTransmitReserved;
     }
 
     /// <summary>Test-only constructor that wires the engine + MOX lookups
@@ -903,6 +904,7 @@ public sealed class TxAudioIngest : IDisposable
         _handler = OnMicPcmBytesFromBrowserMic;
         _hub.MicPcmReceived += _handler;
         _productPluginAudio?.ConfigureTxSink(OnProductPluginTxAudio);
+        _productPluginAudio?.ConfigurePublicListenerTxSink(OnPublicListenerTxAudio);
         _productPluginAudio?.ConfigureTxActiveSink(SetProductPluginInjectionActive);
         _productPluginAudio?.ConfigureTxSpeechBypassSink(SetProductPluginSpeechBypass);
     }
@@ -1742,6 +1744,7 @@ public sealed class TxAudioIngest : IDisposable
     private readonly ProductPluginAudioPort? _productPluginAudio;
     private IDspEngine? _recordingBypassEngine;
     private int _productPluginInjectionActive;
+    private readonly Func<bool> _isPublicListenerTransmitReserved = static () => false;
     private readonly object _productPluginSpeechBypassGate = new();
     private long _productPluginSpeechBypassGeneration;
 
@@ -2163,6 +2166,13 @@ public sealed class TxAudioIngest : IDisposable
         ProcessMicPcm(samples, MicBlockSource.ProductPlugin);
     }
 
+    private void OnPublicListenerTxAudio(ReadOnlySpan<float> samples, MicBlockValidity validity)
+    {
+        if (samples.Length == MicBlockSamples && validity.IsCurrent
+            && Volatile.Read(ref _productPluginInjectionActive) != 0)
+            ProcessMicPcm(samples, MicBlockSource.ProductPlugin, validity);
+    }
+
     private void SetProductPluginInjectionActive(bool active)
     {
         Volatile.Write(ref _productPluginInjectionActive, active ? 1 : 0);
@@ -2241,6 +2251,7 @@ public sealed class TxAudioIngest : IDisposable
         int tailProductDelaySnapshot = 0,
         int[]? tailProductAcceptedSamples = null)
     {
+        if (!IsPermittedDuringPublicListenerTransmit(source, validity)) return;
         long ingressGeneration = Interlocked.Read(ref _voiceIngressGeneration);
         if (!tailReplay && Volatile.Read(ref _voiceTailIngressBlocked) != 0)
             return;
@@ -2390,6 +2401,7 @@ public sealed class TxAudioIngest : IDisposable
         long diagnosticLockStarted = System.Diagnostics.Stopwatch.GetTimestamp();
         lock (_sync)
         {
+            if (!IsPermittedDuringPublicListenerTransmit(source, validity)) return;
             if (_diagnosticIqMox != moxNow || _diagnosticIqSource != source)
             {
                 if (_diagnosticIqRuns.HasSamples && _diagnosticIqSource is { } previousSource)
@@ -2626,7 +2638,8 @@ public sealed class TxAudioIngest : IDisposable
                 // Product/WDSP calls may stall after the native capture route
                 // changed or the block deadline expired. Never publish their
                 // now-stale IQ to either radio transport.
-                if (!(bypassOnset ? IsBufferedCurrent(validity) : IsCurrent(validity)))
+                if (!IsPermittedDuringPublicListenerTransmit(source, validity)
+                    || !(bypassOnset ? IsBufferedCurrent(validity) : IsCurrent(validity)))
                 {
                     _accumulatorFill = 0;
                     return;
@@ -2817,6 +2830,9 @@ public sealed class TxAudioIngest : IDisposable
         catch { /* Diagnostics must not interrupt audio processing. */ }
         _diagnosticPreKeyMutedSamples = _diagnosticIqNonFinite = 0;
     }
+
+    private bool IsPermittedDuringPublicListenerTransmit(MicBlockSource source, MicBlockValidity? validity) =>
+        !_isPublicListenerTransmitReserved() || (source == MicBlockSource.ProductPlugin && validity is not null);
 
     private static bool IsCurrent(MicBlockValidity? validity) =>
         validity is not { } guarded || guarded.IsCurrent;

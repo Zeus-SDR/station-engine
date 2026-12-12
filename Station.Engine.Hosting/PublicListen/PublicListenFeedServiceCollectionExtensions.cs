@@ -52,7 +52,8 @@ public static class PublicListenFeedServiceCollectionExtensions
                 () => BuildStatus(radio, pipeline.PublicOperatorDbm),
                 TimeProvider.System,
                 sp.GetService<ILogger<PublicListenFeed>>(),
-                widebandCapable: () => pipeline.PublicWidebandCapable);
+                widebandCapable: () => pipeline.PublicWidebandCapable,
+                canOfferTransmitAudio: () => pipeline.IsPublicTransmitEgressActive);
             sp.GetRequiredService<StreamingHub>().SetListenerTap(feed);
             return feed;
         });

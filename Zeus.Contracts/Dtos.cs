@@ -1930,9 +1930,8 @@ public sealed record StateDto(
     // ---- Diversity combiner (Thetis DiversityForm / WDSP xdivEXT) ----
     // Two phase-synchronous ADC streams combined with a per-source complex
     // rotation (gain magnitude + phase) to null an interferer or peak a signal.
-    // Null = diversity off (default), byte-identical to today's single-ADC RX
-    // path. See DiversityConfig. Ephemeral — re-armed each session (like PS),
-    // never auto-armed on restart.
+    // Null = diversity off (default), byte-identical to the single-ADC RX path.
+    // See DiversityConfig. Operator settings persist across engine restarts.
     DiversityConfig? Diversity = null,
 
     // ---- NR3 (RNNoise) availability + active model ----
@@ -4029,7 +4028,10 @@ public sealed record AntennaSettingsDto(
     bool HasRxAntennaRelays,
     IReadOnlyList<AntennaBandDto> Bands,
     IReadOnlyList<string>? AvailableRxAux = null,
-    string AlexRevision = "Modern");
+    string AlexRevision = "Modern",
+    bool Ant2ReceiveOnly = false);
+
+public sealed record Ant2ReceiveOnlyRequest(bool? Enabled);
 
 // PUT /api/radio/antenna — sets ONE HF band or the shared "Xvtr" route's
 // antenna + RX-aux selection. TxAnt/RxAnt must parse to HpsdrAntenna; RxAux to the

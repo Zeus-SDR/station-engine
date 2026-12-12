@@ -311,7 +311,7 @@ internal static class TdoaPairAnalyzer
         return Math.Max(0, (2 * values[index] - values[index - 1] - values[index + 1]) / Math.Max(values[index], 1e-12));
     }
 
-    private static void Fft(Complex[] values, bool inverse, CancellationToken token)
+    internal static void Fft(Complex[] values, bool inverse, CancellationToken token)
     {
         int n = values.Length;
         for (int i = 1, j = 0; i < n; i++)

@@ -131,6 +131,8 @@ public sealed partial class RadioService : IDisposable
     private readonly BandMemoryStore? _bandMemoryStore;
     private string? _squelchBandKey;
     private string? _ritXitBandKey;
+    private string? _diversityBandKey;
+    private long? _diversityProbeHz;
     private long? _legacySquelchStartupHz;
     private bool _legacySquelchStartupEnabled;
     // Global (per-radio, NOT per-band) TX-audio source selection. Pushed via
@@ -799,6 +801,18 @@ public sealed partial class RadioService : IDisposable
         // about; existing domain stores (DspSettings, PsSettings, etc.) still
         // hydrate the wider config they own.
         var rsSnap = _radioStateStore?.Get();
+        byte rx1AdcSource = rsSnap?.Rx1AdcSource == 1 ? (byte)1 : (byte)0;
+        byte rx2AdcSource = rsSnap?.Rx2AdcSource == 1 ? (byte)1 : (byte)0;
+        var diversityDefaults = new DiversityConfig();
+        var persistedDiversity = rsSnap is { DiversityEnabled: bool diversityEnabled }
+            ? new DiversityConfig(
+                Enabled: diversityEnabled,
+                Gain: rsSnap.DiversityGain ?? diversityDefaults.Gain,
+                PhaseDeg: rsSnap.DiversityPhaseDeg ?? diversityDefaults.PhaseDeg,
+                SourceRx: rsSnap.DiversitySourceRx ?? diversityDefaults.SourceRx,
+                ReferenceRx: rsSnap.DiversityReferenceRx ?? diversityDefaults.ReferenceRx,
+                Output: rsSnap.DiversityOutput ?? diversityDefaults.Output)
+            : null;
         // Keep the private hardware baseline and the public snapshot in lockstep.
         // Previously StateDto.AttenDb was hydrated while every wire/startup and
         // auto-ATT calculation still read this field's 0 dB initializer.
@@ -806,7 +820,7 @@ public sealed partial class RadioService : IDisposable
         _physicalAttenBaselineDb[0] = Math.Clamp(rsSnap?.Adc0AttenBaselineDb ?? _atten.ClampedDb, 0, 31);
         _physicalAttenBaselineDb[1] = Math.Clamp(rsSnap?.Adc1AttenBaselineDb
             ?? _preferredRadioStore?.GetG2Rx1AttenuatorDb() ?? 0, 0, 31);
-        _atten = new HpsdrAtten(_physicalAttenBaselineDb[0]);
+        _atten = new HpsdrAtten(_physicalAttenBaselineDb[rx1AdcSource]);
         _adcProtection = NormalizeAdcProtection(new AdcProtectionConfig(
             Enabled: rsSnap?.AutoAttEnabled ?? true,
             AttackMs: rsSnap?.AdcProtectionAttackMs ?? 100,
@@ -914,6 +928,7 @@ public sealed partial class RadioService : IDisposable
             AgcTopDb: Math.Clamp(_dspSettingsStore.GetAgcTopDb() ?? DefaultAgcTopDb, MinAgcTopDb, MaxAgcTopDb),
             Agc: persistedAgc,
             Squelch: persistedSquelch,
+            Diversity: persistedDiversity,
             TxLeveling: persistedTxLeveling,
             AttenDb: _atten.ClampedDb,
             Nr: persistedNr,
@@ -1045,6 +1060,7 @@ public sealed partial class RadioService : IDisposable
         }
         InitializeBandSquelch();
         InitializeBandRitXit();
+        InitializeBandDiversity();
         // Seed the ARS latch with the hydrated dial so startup never rewrites a
         // persisted manual shift; only a real tune / mode change re-evaluates.
         _arsLastKey = ArsKeyLocked(_state);
@@ -1096,13 +1112,13 @@ public sealed partial class RadioService : IDisposable
         {
             Receivers = new ReceiverDto[]
             {
-                new(Index: 0, Enabled: true, AdcSource: 0,
+                new(Index: 0, Enabled: true, AdcSource: rx1AdcSource,
                     VfoHz: _state.VfoHz, Mode: _state.Mode,
                     FilterLowHz: _state.FilterLowHz, FilterHighHz: _state.FilterHighHz,
                     FilterPresetName: _state.FilterPresetName, AfGainDb: _state.Rx1AfGainDb,
                     SampleRateHz: _state.SampleRate, Muted: _state.Rx1Muted,
                     NrMode: persistedNr.NrMode, Nr: persistedNr),
-                new(Index: 1, Enabled: _state.Rx2Enabled, AdcSource: 0,
+                new(Index: 1, Enabled: _state.Rx2Enabled, AdcSource: rx2AdcSource,
                     VfoHz: hydVfoB, Mode: hydModeB,
                     FilterLowHz: hydFilterLowB, FilterHighHz: hydFilterHighB,
                     FilterPresetName: hydPresetB, AfGainDb: hydAfGainB,
@@ -2848,6 +2864,8 @@ public sealed partial class RadioService : IDisposable
         // mutation would let a now-hidden receiver be selected after disable.
         Mutate(s =>
         {
+            if (index == 1 && _antennaStore?.Ant2ReceiveOnly == true)
+                return null;
             ThrowIfPaCalibrationInvariantMutation("TX receiver");
             previousTx = TxFrequencyHzLocked(s);
             int target = ClampTxReceiverIndexUnderLock(index);
@@ -2861,8 +2879,9 @@ public sealed partial class RadioService : IDisposable
                     TxReceiverIndex = target,
                     TxVfo = target == 1 ? TxVfo.B : TxVfo.A,
                 };
-        });
+        }, out bool applied);
         var snap = Snapshot();
+        if (!applied) return snap;
         PushCwKeyerEnabledToP1();
         if (BandRoutingChanged(previousTx, RadioFrequencyResolver.TxFrequencyHz(snap)))
         {
@@ -2890,6 +2909,11 @@ public sealed partial class RadioService : IDisposable
         string? refused = null;
         Mutate(s =>
         {
+            if (index == 1 && _antennaStore?.Ant2ReceiveOnly == true)
+            {
+                refused = "tx-receiver-unavailable";
+                return null;
+            }
             int resolved = ClampTxReceiverIndexUnderLock(index);
             if (resolved != index)
             {
@@ -3134,9 +3158,12 @@ public sealed partial class RadioService : IDisposable
         SetVfoCore(hz, fromExternal, paCalibrationOwner: false);
 
     internal StateDto SetPaCalibrationVfo(long hz) =>
-        SetVfoCore(hz, fromExternal: true, paCalibrationOwner: true);
+        SetVfoCore(hz, fromExternal: true, paCalibrationOwner: true, diversityProbe: true);
 
-    private StateDto SetVfoCore(long hz, bool fromExternal, bool paCalibrationOwner)
+    internal StateDto SetReceiveProbeVfo(long hz) =>
+        SetVfoCore(hz, fromExternal: true, paCalibrationOwner: false, diversityProbe: true);
+
+    private StateDto SetVfoCore(long hz, bool fromExternal, bool paCalibrationOwner, bool diversityProbe = false)
     {
         long clamped = ClampTuningFrequency(hz);
         // VFO lock guards operator dial tuning only. External sources
@@ -3212,7 +3239,7 @@ public sealed partial class RadioService : IDisposable
             if (!paCalibrationOwner)
                 ThrowIfPaCalibrationInvariantMutation("VFO");
             return s with { VfoHz = clamped, RadioLoHz = radioLoNew };
-        });
+        }, diversityProbe: diversityProbe);
         PushPrimaryRadioFrequency(radioLoNew);
         // Band edge crossed? Per-band PA gain / OC bits may have swapped — push
         // the new snapshot before the next TX frame ships. Cheap when no
@@ -4913,6 +4940,7 @@ public sealed partial class RadioService : IDisposable
     {
         Mutate(s =>
         {
+            CancelDiversityAttenuationTrialNoLock();
             _atten = atten;
             int adc = _p2Client is not null ? PrimaryAttenuationAdcNoLock(s) : ReceiverAdcSource(s, 0) == 1 ? 1 : 0;
             _physicalAttenBaselineDb[adc] = atten.ClampedDb;
@@ -4925,7 +4953,7 @@ public sealed partial class RadioService : IDisposable
                 _attOffsetDb,
                 Math.Min(_adcProtection.MaxOffsetDb, HpsdrAtten.MaxDb - _atten.ClampedDb));
             return s with { AttenDb = atten.ClampedDb, AttOffsetDb = _attOffsetDb };
-        });
+        }, out _, SaveManualDiversityAttenuationNoLock);
         // Honour any active auto-ATT offset when the user adjusts the baseline.
         // _lastAppliedEffectiveDb is invalidated so the new sum reaches the radio
         // even if it happens to equal the previous effective value.
@@ -4977,6 +5005,7 @@ public sealed partial class RadioService : IDisposable
         bool changed = false;
         lock (_sync)
         {
+            CancelDiversityAttenuationTrialNoLock();
             if (_state.AutoAttEnabled == enabled) return _state;
             changed = true;
             _adcProtection = _adcProtection with { Enabled = enabled };
@@ -5488,6 +5517,7 @@ public sealed partial class RadioService : IDisposable
             {
                 moxFell = _mox && !on;
                 chatMoxSequence = ++_chatMoxSequence;
+                if (on) CancelDiversityAttenuationTrialNoLock();
                 _mox = on;
                 // A FreeDV sideband change requested during the over lands now.
                 if (moxFell) freeDvSidebandApplied = ApplyFreeDvForcesUsbLocked();
@@ -6199,6 +6229,7 @@ public sealed partial class RadioService : IDisposable
         lock (_sync)
         {
             tuneFell = _tunActive && !on;
+            if (on) CancelDiversityAttenuationTrialNoLock();
             _tunActive = on;
             if (!on) _tunSwrFoldbackActive = 0;
             _txFrequencyTransition = false;
@@ -6317,6 +6348,40 @@ public sealed partial class RadioService : IDisposable
         var snap = Snapshot();
         _rfFilterStore.Reset(EffectiveBoardKind, snap, IsTxActive(), snap.PsEnabled);
         return GetRfFilterSettings();
+    }
+
+    internal bool TrySetAnt2ReceiveOnly(bool enabled)
+    {
+        if (_antennaStore is null) return false;
+        bool accepted = false;
+        Mutate(s =>
+        {
+            if (_antennaStore.Ant2ReceiveOnly == enabled)
+            {
+                accepted = true;
+                return null;
+            }
+            if (_mox || _tunActive || _txFrequencyTransition || Volatile.Read(ref _hostCwKeying) != 0
+                || _activeClient is { HardwarePtt: true } or { CwKeyDown: true }
+                || _p2Client?.HardwareCwSidetoneActive(needsBreakInOrPtt: true) == true)
+                return null;
+
+            ThrowIfPaCalibrationInvariantMutation("ANT 2 transmit lockout");
+            return enabled && s.TxReceiverIndex == 1
+                ? s with { TxReceiverIndex = 0, TxVfo = TxVfo.A }
+                : s;
+        }, out bool applied, persistAccepted: _ => _antennaStore.SetAnt2ReceiveOnly(enabled));
+        if (applied) RecomputePaAndPush();
+        return accepted || applied;
+    }
+
+    internal HpsdrAntenna ResolveTxAntenna(HpsdrAntenna antenna) =>
+        _antennaStore?.ResolveTxAntenna(antenna) ?? antenna;
+
+    internal void PushTxAntenna(HpsdrAntenna antenna, Action<HpsdrAntenna> push)
+    {
+        if (_antennaStore is null) push(antenna);
+        else _antennaStore.PushTxAntenna(antenna, push);
     }
 
     internal bool IsTxActive()
@@ -6592,10 +6657,12 @@ public sealed partial class RadioService : IDisposable
         {
             if (req.Rx1AttenuatorDb is int baseline)
             {
+                CancelDiversityAttenuationTrialNoLock();
                 _physicalAttenBaselineDb[1] = Math.Clamp(baseline, 0, 31);
                 _physicalProtection[1].ClampOffset(_adcProtection, _physicalAttenBaselineDb[1]);
                 if (_p2Client is not null && ReceiverAdcSource(_state, 0) == 1)
                     _state = ProjectPhysicalPrimaryNoLock(_state);
+                SaveManualDiversityAttenuationNoLock(_state);
                 _stateDirty = true;
             }
         }
@@ -6987,7 +7054,8 @@ public sealed partial class RadioService : IDisposable
         // relays (ControlFrame.EncodeTxAntennaC4Bits includes Hermes-class,
         // ANAN-100D/200D and G2E), and deferred to the unkey edge while keyed.
         // P2 TX antenna rides alex0[26:24] in the SetAntennas snapshot below.
-        ActiveClient?.SetAntennaTx(antSel.TxAnt);
+        if (ActiveClient is { } client)
+            PushTxAntenna(antSel.TxAnt, client.SetAntennaTx);
 
         PaSnapshotChanged?.Invoke(new PaRuntimeSnapshot(
             DriveByte: driveByte,
@@ -7358,6 +7426,17 @@ public sealed partial class RadioService : IDisposable
         var memory = _bandMemoryStore.GetRitXit(band) ?? RitXitMemory(_state);
         _state = WithRitXitMemory(_state, memory);
         _bandMemoryStore.SetRitXit(band, RitXitMemory(_state));
+    }
+
+    private void InitializeBandDiversity()
+    {
+        if (_bandMemoryStore is null) return;
+        _diversityBandKey = RuntimeBandKey(_state.VfoHz);
+        if (_diversityBandKey is not { } band) return;
+        if (_bandMemoryStore.GetDiversity(band) is { } recalled)
+            _state = _state with { Diversity = recalled };
+        else
+            _bandMemoryStore.SetDiversity(band, _state.Diversity ?? new DiversityConfig());
     }
 
     private void InitializeBandSquelch()
@@ -8114,15 +8193,17 @@ public sealed partial class RadioService : IDisposable
         FlushState();
     }
 
-    private void Mutate(Func<StateDto, StateDto> fn)
-        => Mutate(s => (StateDto?)fn(s), out _);
+    private void Mutate(Func<StateDto, StateDto> fn, bool diversityProbe = false)
+        => Mutate(s => (StateDto?)fn(s), out _, diversityProbe: diversityProbe);
 
     // Conditional mutation seam for compare-and-swap style recalls. A null
     // result aborts without dirtying or broadcasting the unchanged state.
     // Unconditional Mutate delegates here so the Receivers/MaxReceivers/
     // ConnectedProtocol projection lives in exactly one place.
     private void Mutate(Func<StateDto, StateDto?> fn, out bool applied,
-        Action<StateDto>? persistAccepted = null, bool recallBandSquelch = true)
+        Action<StateDto>? persistAccepted = null, bool recallBandSquelch = true,
+        DiversityAttenuationTrial? diversityTrialCommit = null, bool diversityProbe = false,
+        bool reconnectDiversity = false)
     {
         StateDto? next;
         bool arsChanged = false;
@@ -8146,6 +8227,17 @@ public sealed partial class RadioService : IDisposable
                     var memory = squelchBand is null ? null : _bandMemoryStore!.GetRitXit(squelchBand);
                     next = WithRitXitMemory(next, memory ?? new(false, 0, false, 0));
                 }
+                // Temporary calibration dials must not recall or seed a band's
+                // mix. An explicit diversity edit still belongs to its RF band.
+                bool diversityEdited = _state.Diversity != next.Diversity;
+                long? probeHz = diversityProbe ? next.VfoHz
+                    : _diversityProbeHz == next.VfoHz ? _diversityProbeHz : null;
+                string? diversityBand = probeHz.HasValue && !diversityEdited ? _diversityBandKey : squelchBand;
+                bool diversityBandChanged = diversityBand != _diversityBandKey;
+                var recalledDiversity = !diversityEdited && diversityBandChanged && diversityBand is not null
+                    ? _bandMemoryStore!.GetDiversity(diversityBand) : null;
+                if (recalledDiversity is not null)
+                    next = next with { Diversity = recalledDiversity };
                 bool? seedSquelch = null;
                 if (_bandMemoryStore is not null && (squelchBand != _squelchBandKey
                     || (_legacySquelchStartupHz is { } startupHz && startupHz != next.VfoHz)))
@@ -8178,9 +8270,21 @@ public sealed partial class RadioService : IDisposable
                 // keyed-while-tuning shift is validated on the shifted carrier.
                 next = ApplyAutoRepeaterShiftLocked(next, out arsChanged);
                 TransmitSafetyStateChanging?.Invoke(_state, next);
+                if (recalledDiversity is not null && _p2Client is not null
+                    && recalledDiversity.Enabled != (_state.Diversity?.Enabled ?? false))
+                    next = ProjectPhysicalPrimaryNoLock(next);
+                if (_diversityAttenuationTrial is { } trial && !ReferenceEquals(trial, diversityTrialCommit)
+                    && (SignalContextChanged(_state, next) || GetDiversityMeasurementContext(next) != trial.Original))
+                    CancelDiversityAttenuationTrialNoLock();
+                if (diversityBand is not null && !probeHz.HasValue
+                    && (diversityBandChanged || reconnectDiversity
+                        || (_state.Diversity?.Enabled != true && next.Diversity?.Enabled == true)))
+                    next = RecallDiversityAttenuationNoLock(next, diversityBand);
                 bool ritXitChanged = RitXitMemory(_state) != RitXitMemory(next);
                 if (SignalContextChanged(_state, next)) _signalContextGeneration++;
                 _state = next;
+                _diversityBandKey = diversityBand;
+                _diversityProbeHz = probeHz;
                 _ritXitBandKey = squelchBand;
                 if (squelchBand is not null && (ritXitBandChanged || ritXitChanged))
                     _bandMemoryStore!.SetRitXit(squelchBand, RitXitMemory(next));
@@ -8196,6 +8300,18 @@ public sealed partial class RadioService : IDisposable
                 // Persist before publishing so even a subscriber's immediate
                 // leave-and-return sees the just-accepted per-band choice.
                 persistAccepted?.Invoke(next);
+                // Store an accepted edit immediately, and seed a first visit
+                // with the inherited mix. Departures need no write.
+                if (diversityBand is not null && recalledDiversity is null
+                    && (diversityBandChanged || diversityEdited || diversityTrialCommit is not null))
+                {
+                    // A winning pair may leave the digital weights unchanged.
+                    // Save all four parameters together after the commit callback.
+                    var config = next.Diversity ?? new DiversityConfig();
+                    _bandMemoryStore!.SetDiversity(diversityBand, config,
+                        config.Enabled && !probeHz.HasValue && SupportsBandAttenuationNoLock(next)
+                            ? PhysicalBaselinesNoLock() : null);
+                }
             }
         }
         catch (TransmitSafetyRejectedException ex)
@@ -8446,6 +8562,12 @@ public sealed partial class RadioService : IDisposable
                 Adc0AttenBaselineDb = physicalBaselines[0],
                 Adc1AttenBaselineDb = physicalBaselines[1],
                 AutoAgcEnabled = snap.AutoAgcEnabled,
+                DiversityEnabled = snap.Diversity?.Enabled,
+                DiversityGain = snap.Diversity?.Gain,
+                DiversityPhaseDeg = snap.Diversity?.PhaseDeg,
+                DiversitySourceRx = snap.Diversity?.SourceRx,
+                DiversityReferenceRx = snap.Diversity?.ReferenceRx,
+                DiversityOutput = snap.Diversity?.Output,
                 RxLevelerEnabled = snap.RxLevelerEnabled,
                 RxLevelerMode = rxLeveler.Mode,
                 RxLevelerTargetRmsDb = rxLeveler.TargetRmsDb,
@@ -8483,9 +8605,9 @@ public sealed partial class RadioService : IDisposable
                 TxTimeoutSec = snap.TxTimeoutSec,
                 SwrTripBypass = snap.SwrTripBypass,
                 RadioLoHz = snap.RadioLoHz,
-                // RX2 tuning persists from the canonical Receivers[1] entry (the
-                // flat VFO-B StateDto fields are gone); the RadioStateEntry schema
-                // is unchanged so older/newer DBs round-trip identically.
+                // RX2 retains its tuning and ADC assignment even when disabled.
+                Rx1AdcSource = ReceiverAdcSource(snap, 0),
+                Rx2AdcSource = rx2Snap.AdcSource,
                 Rx2Enabled = snap.Rx2Enabled,
                 VfoBHz = rx2Snap.VfoHz,
                 ModeB = rx2Snap.Mode,
@@ -8543,6 +8665,7 @@ public sealed partial class RadioService : IDisposable
         lock (_sync)
         {
             previous = _p2Client;
+            CancelDiversityAttenuationTrialNoLock();
             _signalContextGeneration++;
             _p2Active = true;
             _p2BoardKind = boardKind;
@@ -8571,20 +8694,24 @@ public sealed partial class RadioService : IDisposable
         }
         if (previous is not null) previous.TelemetryReceived -= OnP2Telemetry;
         if (client is not null) client.TelemetryReceived += OnP2Telemetry;
-        Mutate(s => s with
+        Mutate(s =>
         {
-            Status = ConnectionStatus.Connected,
-            Endpoint = endpoint,
-            SampleRate = sampleRateHz,
-            // The fresh P2 client and engine must receive a disarmed replay
-            // before persisted intent is sanitized at the connect tail.
-            PsEnabled = false,
-            ZoomLevel = Math.Min(
-                s.ZoomLevel,
-                P2WidebandZoomPolicy.MaxGlobalZoomForRate(sampleRateHz)),
-            AttOffsetDb = 0,
-            AdcOverloadWarning = false,
-        });
+            var connected = s with
+            {
+                Status = ConnectionStatus.Connected,
+                Endpoint = endpoint,
+                SampleRate = sampleRateHz,
+                // The fresh P2 client and engine must receive a disarmed replay
+                // before persisted intent is sanitized at the connect tail.
+                PsEnabled = false,
+                ZoomLevel = Math.Min(
+                    s.ZoomLevel,
+                    P2WidebandZoomPolicy.MaxGlobalZoomForRate(sampleRateHz)),
+                AttOffsetDb = 0,
+                AdcOverloadWarning = false,
+            };
+            return client is null ? connected : ProjectPhysicalPrimaryNoLock(connected);
+        }, out _, reconnectDiversity: true);
         // P2 is alive — PA defaults should reflect G2 / Orion class so the
         // operator sees realistic numbers when they open the PA panel.
         RecomputePaAndPush();
@@ -8630,6 +8757,7 @@ public sealed partial class RadioService : IDisposable
         lock (_sync)
         {
             previous = _p2Client;
+            CancelDiversityAttenuationTrialNoLock();
             _signalContextGeneration++;
             _p2Client = null;
             _p2CodecSidetoneRoute = P2CodecSidetoneRoute.None;
@@ -8687,6 +8815,7 @@ public sealed partial class RadioService : IDisposable
         lock (_sync)
         {
             previous = _p2Client;
+            CancelDiversityAttenuationTrialNoLock();
             _signalContextGeneration++;
             _p2Client = null;
             _p2CodecSidetoneRoute = P2CodecSidetoneRoute.None;

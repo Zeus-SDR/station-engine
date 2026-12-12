@@ -23,6 +23,9 @@ public static class PublicStreamId
     /// <summary>Read-only mirror of the operator's RX1 view / listen-along audio.</summary>
     public const byte OperatorView = 0x00;
 
+    /// <summary>Station transmit audio on the internal PCM feed.</summary>
+    public const byte TransmitAudio = 0x01;
+
     /// <summary>Protocol-2 raw-ADC wideband overview (Phase 2).</summary>
     public const byte WidebandOverview = 0xF0;
 
@@ -49,6 +52,7 @@ public enum ListenerFeedDemandFlags : byte
     OperatorView = 1,
     ListenAlong = 2,
     Wideband = 4,
+    TransmitAudio = 8,
 }
 
 /// <summary>
