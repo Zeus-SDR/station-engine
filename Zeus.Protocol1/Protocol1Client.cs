@@ -432,6 +432,33 @@ public sealed class Protocol1Client : IProtocol1Client
     /// previously a silent bare-return).</summary>
     public long Ps4DdcSyncFailCount => Interlocked.Read(ref _ps4DdcSyncFailTotal);
     public event Action<TelemetryReading>? TelemetryReceived;
+    private KeyOnTelemetryBlanker _wireMoxTelemetryBlanker;
+    private KeyOnTelemetryBlanker _pttEchoTelemetryBlanker;
+    private bool _builtMox;
+    private bool _telemetryJackKeyDown;
+    internal Func<long> TelemetryTimestampProvider { get; set; } = Stopwatch.GetTimestamp;
+
+    private void PublishTelemetry(TelemetryReading reading, byte c0)
+    {
+        if (BoardKind == HpsdrBoardKind.HermesLite2)
+        {
+            long now = TelemetryTimestampProvider();
+            // Bit 0 always reports PTT. On ACKs bits 6:1 carry the command
+            // address, so retain the jack level from the last status frame.
+            if ((c0 & 0x80) == 0)
+                _telemetryJackKeyDown = (c0 & 0x04) != 0;
+            _pttEchoTelemetryBlanker.Observe(_telemetryJackKeyDown || (c0 & 0x01) != 0, now,
+                cw: _telemetryJackKeyDown || Volatile.Read(ref _cwKeyerEnabled) != 0,
+                wireMox: _wireMoxTelemetryBlanker.Keyed);
+            if (_wireMoxTelemetryBlanker.ShouldDrop(now) || _pttEchoTelemetryBlanker.ShouldDrop(now))
+                return;
+        }
+
+        if (reading.C0Address == 0) return;
+        try { TelemetryReceived?.Invoke(reading); }
+        catch (Exception ex) { _log.LogWarning(ex, "TelemetryReceived handler threw"); }
+    }
+
     public event Action<AdcOverloadStatus>? AdcOverloadObserved;
     public event Action<bool>? HardwarePttChanged;
     /// <summary>Fires on the edge of the board-decoded CW key state: HL2's
@@ -678,16 +705,8 @@ public sealed class Protocol1Client : IProtocol1Client
             // ADC-overload signals freeze for the duration of any PS+TUN
             // window — operator sees 0.0 W in the meter while the radio is
             // visibly transmitting.
-            if (telemetry0.C0Address != 0)
-            {
-                try { TelemetryReceived?.Invoke(telemetry0); }
-                catch (Exception ex) { _log.LogWarning(ex, "TelemetryReceived handler threw"); }
-            }
-            if (telemetry1.C0Address != 0)
-            {
-                try { TelemetryReceived?.Invoke(telemetry1); }
-                catch (Exception ex) { _log.LogWarning(ex, "TelemetryReceived handler threw"); }
-            }
+            PublishTelemetry(telemetry0, packet[PacketParser.MetisHeaderLength + 3]);
+            PublishTelemetry(telemetry1, packet[PacketParser.MetisHeaderLength + PacketParser.UsbFrameLength + 3]);
             try { AdcOverloadObserved?.Invoke(AdcOverloadStatus.FromBits(overloadBits)); }
             catch (Exception ex) { _log.LogWarning(ex, "AdcOverloadObserved handler threw"); }
 
@@ -960,16 +979,8 @@ public sealed class Protocol1Client : IProtocol1Client
             ObserveSequence(seq);
             Interlocked.Increment(ref _totalFrames);
 
-            if (telemetry0.C0Address != 0)
-            {
-                try { TelemetryReceived?.Invoke(telemetry0); }
-                catch (Exception ex) { _log.LogWarning(ex, "TelemetryReceived handler threw"); }
-            }
-            if (telemetry1.C0Address != 0)
-            {
-                try { TelemetryReceived?.Invoke(telemetry1); }
-                catch (Exception ex) { _log.LogWarning(ex, "TelemetryReceived handler threw"); }
-            }
+            PublishTelemetry(telemetry0, packet[PacketParser.MetisHeaderLength + 3]);
+            PublishTelemetry(telemetry1, packet[PacketParser.MetisHeaderLength + PacketParser.UsbFrameLength + 3]);
             try { AdcOverloadObserved?.Invoke(AdcOverloadStatus.FromBits(overloadBits)); }
             catch (Exception ex) { _log.LogWarning(ex, "AdcOverloadObserved handler threw"); }
 
@@ -2598,6 +2609,13 @@ public sealed class Protocol1Client : IProtocol1Client
     internal void RetainPsFeedbackObservationForTest(float rxPeak, float txPeak)
         => RetainPsFeedbackObservation(rxPeak, txPeak);
 
+    internal bool HandleSingleDdcPacketForTest(ReadOnlySpan<byte> packet)
+    {
+        int rxPktCounter = 0;
+        return HandleSingleDdcPacket(packet, new short[PacketParser.ComplexSamplesPerPacket],
+            new RxFailurePolicy(ConsecutiveTimeoutsBeforeGiveUp), ref rxPktCounter);
+    }
+
     internal bool HandlePs2DdcPacketForTest(ReadOnlySpan<byte> packet)
         => HandlePs2DdcPacket(packet, new short[PacketParser.TwoDdcSamplesPerPacket]);
 
@@ -3066,114 +3084,7 @@ public sealed class Protocol1Client : IProtocol1Client
                     }
                 }
 
-                var rented = ArrayPool<double>.Shared.Rent(2 * PacketParser.ComplexSamplesPerPacket);
-                bool ok = PacketParser.TryParsePacket(
-                    buffer.AsSpan(0, n),
-                    rented,
-                    out uint seq,
-                    out int samples,
-                    out TelemetryReading telemetry0,
-                    out TelemetryReading telemetry1,
-                    out byte overloadBits);
-
-                if (!ok)
-                {
-                    ArrayPool<double>.Shared.Return(rented);
-                    continue;
-                }
-
-                ObserveSequence(seq);
-                failurePolicy.RecordSuccess();
-                Interlocked.Increment(ref _totalFrames);
-
-                // Fire per-frame: each USB frame's C&C is processed independently,
-                // so pairs like (addr=1, addr=2) both contribute updates. The former
-                // "last wins" logic masked the FWD reading whenever the HL2 paired
-                // its FWD frame with a REF frame.
-                // Synchronous fan-out; handlers must not block the RX thread.
-                if (telemetry0.C0Address != 0)
-                {
-                    try { TelemetryReceived?.Invoke(telemetry0); }
-                    catch (Exception ex) { _log.LogWarning(ex, "TelemetryReceived handler threw"); }
-                }
-                if (telemetry1.C0Address != 0)
-                {
-                    try { TelemetryReceived?.Invoke(telemetry1); }
-                    catch (Exception ex) { _log.LogWarning(ex, "TelemetryReceived handler threw"); }
-                }
-
-                // Overload status fires every packet — the auto-ATT control loop
-                // needs cleared-frame signals as well as set ones to decay the offset.
-                try { AdcOverloadObserved?.Invoke(AdcOverloadStatus.FromBits(overloadBits)); }
-                catch (Exception ex) { _log.LogWarning(ex, "AdcOverloadObserved handler threw"); }
-
-                // Hardware-PTT (C0[0]) echo from the radio. Fires on edge so
-                // ExternalPttService can lift the host MOX when the operator
-                // keys the rear KEY jack or an external PTT line.
-                UpdateHardwarePtt(PacketParser.ExtractHardwarePtt(buffer.AsSpan(0, n)));
-                // Board-decoded CW key-down drives the local sidetone,
-                // separate from the held PTT.
-                UpdateCwKeyDown(PacketParser.ExtractCwKeyDown(buffer.AsSpan(0, n), BoardKind));
-
-                var rateHz = (HpsdrSampleRate)Volatile.Read(ref _rate) switch
-                {
-                    HpsdrSampleRate.Rate48k => 48_000,
-                    HpsdrSampleRate.Rate96k => 96_000,
-                    HpsdrSampleRate.Rate192k => 192_000,
-                    HpsdrSampleRate.Rate384k => 384_000,
-                    _ => 48_000,
-                };
-
-                // Codec mic / line-in relay (issue #992) — only when a radio audio
-                // source is armed (handler attached). Reuses the per-RxLoop scratch
-                // (above), no per-packet alloc, no work when the handler is null
-                // (Host source).
-                var micHandlerSnap = _radioMicHandler;
-                if (micHandlerSnap is not null)
-                {
-                    int micCount = PacketParser.ExtractMicSamples(buffer.AsSpan(0, n), micScratch);
-                    if (micCount > 0)
-                    {
-                        try { micHandlerSnap(new ReadOnlySpan<short>(micScratch, 0, micCount), rateHz); }
-                        catch (Exception ex) { _log.LogWarning(ex, "p1.rx radio-mic handler threw"); }
-                    }
-                }
-
-                // Pace the TX loop off the HL2's own clock. HL2 emits RX
-                // packets at (rateHz / 126) pkt/s; we want TX at (48_000/126)
-                // = 381 pkt/s, so signal every Nth RX packet where
-                // N = rateHz / 48_000. At 48k RX that's 1:1 (piHPSDR-style),
-                // at 192k it's 1 TX per 4 RX.
-                int txDivider = Math.Max(1, rateHz / 48_000);
-                if ((++rxPktCounter % txDivider) == 0)
-                {
-                    ReleaseNormalTxCredit();
-                }
-
-                var memory = new ReadOnlyMemory<double>(rented, 0, 2 * samples);
-                var frame = new IqFrame(memory, samples, rateHz, seq, NowNs());
-                // iter5: prefer the synchronous sink when attached — the sink
-                // takes ownership of `rented` on a successful (non-throwing)
-                // return and must arrange the ArrayPool return when done. On
-                // throw, we return the buffer here so a broken consumer
-                // can't leak the pool.
-                var sinkSnap = Volatile.Read(ref _rxSink);
-                if (sinkSnap != null)
-                {
-                    try { InvokeRxSink(sinkSnap, in frame); }
-                    catch (Exception ex)
-                    {
-                        _log.LogError(ex, "p1.rx.sink_threw kind=iq");
-                        ArrayPool<double>.Shared.Return(rented);
-                    }
-                }
-                else
-                {
-                    // DropOldest: full-channel writes never block; oldest frame is discarded.
-                    // Its rented buffer is not returned to ArrayPool — we accept that the pool
-                    // will re-allocate rather than complicate ownership for MVP.
-                    _channel.Writer.TryWrite(frame);
-                }
+                HandleSingleDdcPacket(buffer.AsSpan(0, n), micScratch, failurePolicy, ref rxPktCounter);
             }
         }
         catch (Exception ex)
@@ -3232,6 +3143,112 @@ public sealed class Protocol1Client : IProtocol1Client
                     return false;
             }
         }
+    }
+
+    private bool HandleSingleDdcPacket(ReadOnlySpan<byte> packet, short[] micScratch,
+        RxFailurePolicy failurePolicy, ref int rxPktCounter)
+    {
+        var rented = ArrayPool<double>.Shared.Rent(2 * PacketParser.ComplexSamplesPerPacket);
+        bool ok = PacketParser.TryParsePacket(
+            packet,
+            rented,
+            out uint seq,
+            out int samples,
+            out TelemetryReading telemetry0,
+            out TelemetryReading telemetry1,
+            out byte overloadBits);
+
+        if (!ok)
+        {
+            ArrayPool<double>.Shared.Return(rented);
+            return false;
+        }
+
+        ObserveSequence(seq);
+        failurePolicy.RecordSuccess();
+        Interlocked.Increment(ref _totalFrames);
+
+        // Fire per-frame: each USB frame's C&C is processed independently,
+        // so pairs like (addr=1, addr=2) both contribute updates. The former
+        // "last wins" logic masked the FWD reading whenever the HL2 paired
+        // its FWD frame with a REF frame.
+        // Synchronous fan-out; handlers must not block the RX thread.
+        PublishTelemetry(telemetry0, packet[PacketParser.MetisHeaderLength + 3]);
+        PublishTelemetry(telemetry1, packet[PacketParser.MetisHeaderLength + PacketParser.UsbFrameLength + 3]);
+
+        // Overload status fires every packet — the auto-ATT control loop
+        // needs cleared-frame signals as well as set ones to decay the offset.
+        try { AdcOverloadObserved?.Invoke(AdcOverloadStatus.FromBits(overloadBits)); }
+        catch (Exception ex) { _log.LogWarning(ex, "AdcOverloadObserved handler threw"); }
+
+        // Hardware-PTT (C0[0]) echo from the radio. Fires on edge so
+        // ExternalPttService can lift the host MOX when the operator
+        // keys the rear KEY jack or an external PTT line.
+        UpdateHardwarePtt(PacketParser.ExtractHardwarePtt(packet));
+        // Board-decoded CW key-down drives the local sidetone,
+        // separate from the held PTT.
+        UpdateCwKeyDown(PacketParser.ExtractCwKeyDown(packet, BoardKind));
+
+        var rateHz = (HpsdrSampleRate)Volatile.Read(ref _rate) switch
+        {
+            HpsdrSampleRate.Rate48k => 48_000,
+            HpsdrSampleRate.Rate96k => 96_000,
+            HpsdrSampleRate.Rate192k => 192_000,
+            HpsdrSampleRate.Rate384k => 384_000,
+            _ => 48_000,
+        };
+
+        // Codec mic / line-in relay (issue #992) — only when a radio audio
+        // source is armed (handler attached). Reuses the per-RxLoop scratch
+        // (above), no per-packet alloc, no work when the handler is null
+        // (Host source).
+        var micHandlerSnap = _radioMicHandler;
+        if (micHandlerSnap is not null)
+        {
+            int micCount = PacketParser.ExtractMicSamples(packet, micScratch);
+            if (micCount > 0)
+            {
+                try { micHandlerSnap(new ReadOnlySpan<short>(micScratch, 0, micCount), rateHz); }
+                catch (Exception ex) { _log.LogWarning(ex, "p1.rx radio-mic handler threw"); }
+            }
+        }
+
+        // Pace the TX loop off the HL2's own clock. HL2 emits RX
+        // packets at (rateHz / 126) pkt/s; we want TX at (48_000/126)
+        // = 381 pkt/s, so signal every Nth RX packet where
+        // N = rateHz / 48_000. At 48k RX that's 1:1 (piHPSDR-style),
+        // at 192k it's 1 TX per 4 RX.
+        int txDivider = Math.Max(1, rateHz / 48_000);
+        if ((++rxPktCounter % txDivider) == 0)
+        {
+            ReleaseNormalTxCredit();
+        }
+
+        var memory = new ReadOnlyMemory<double>(rented, 0, 2 * samples);
+        var frame = new IqFrame(memory, samples, rateHz, seq, NowNs());
+        // iter5: prefer the synchronous sink when attached — the sink
+        // takes ownership of `rented` on a successful (non-throwing)
+        // return and must arrange the ArrayPool return when done. On
+        // throw, we return the buffer here so a broken consumer
+        // can't leak the pool.
+        var sinkSnap = Volatile.Read(ref _rxSink);
+        if (sinkSnap != null)
+        {
+            try { InvokeRxSink(sinkSnap, in frame); }
+            catch (Exception ex)
+            {
+                _log.LogError(ex, "p1.rx.sink_threw kind=iq");
+                ArrayPool<double>.Shared.Return(rented);
+            }
+        }
+        else
+        {
+            // DropOldest: full-channel writes never block; oldest frame is discarded.
+            // Its rented buffer is not returned to ArrayPool — we accept that the pool
+            // will re-allocate rather than complicate ownership for MVP.
+            _channel.Writer.TryWrite(frame);
+        }
+        return true;
     }
 
     /// <summary>
@@ -3633,17 +3650,23 @@ public sealed class Protocol1Client : IProtocol1Client
             in odd,
             iqSource,
             rxAudioSource);
+        // Arm before the radio can answer. A failed send leaves the last
+        // sent MOX level intact so the next keyed attempt arms again.
+        _builtMox = (packet[PacketParser.MetisHeaderLength + 3] & 0x01) != 0;
+        if (_builtMox && !_wireMoxTelemetryBlanker.Keyed)
+            _wireMoxTelemetryBlanker.Arm(TelemetryTimestampProvider());
     }
 
     /// <summary>
-    /// The packet just built was accepted by the socket. Promote its drive pair
-    /// and its CW-keyer latch update (both track what the gateware has actually
-    /// been sent, so an unsent datagram must never commit either).
+    /// The packet just built was accepted by the socket. Promote its drive pair,
+    /// its CW-keyer latch update and its MOX level (all track what the gateware
+    /// has actually been sent, so an unsent datagram must never commit any).
     /// </summary>
     internal void CommitDriveWirePairing()
     {
         _driveWirePairing.Commit();
         _cwKeyerWireState.Commit();
+        _wireMoxTelemetryBlanker.Keyed = _builtMox;
     }
 
     private void RunTxLoop(CancellationToken ct)
@@ -3659,6 +3682,7 @@ public sealed class Protocol1Client : IProtocol1Client
         // frame of this run commits, MOX frames strip the I[2:0] keyer inputs.
         _driveWirePairing.Reset();
         _cwKeyerWireState.Reset();
+        _wireMoxTelemetryBlanker.Keyed = false;
         ResetLastSentTxIqScaleForTxLoopStart();
         try
         {

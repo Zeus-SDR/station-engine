@@ -268,6 +268,8 @@ public sealed class CwEngine : BackgroundService
         string? refusal = null;
         int depth;
         bool quietRefusal = false;
+        long refusalSeq = 0;
+        CwEngineStatus? refusalStatus = null;
         lock (_abortLock)
         {
             if (identity is not null && !CwJobIds.IsValid(identity))
@@ -288,6 +290,17 @@ public sealed class CwEngine : BackgroundService
             // Sending snapshot with Idle. The owner already released it.
             quietRefusal = refusal is (InvalidJobIdReason or CancelledJobReason)
                 && (_currentAbort is not null || depth > 0);
+            // Claim the refusal's status here, like Abort does, so its depth
+            // is exact for its sequence number. Claimed after this lock, an
+            // abort or drain in between would leave this Idle newest with a
+            // depth the queue no longer has.
+            if (refusal is not null && !quietRefusal)
+            {
+                refusalSeq = ++_statusSeq;
+                refusalStatus = MakeStatus(
+                    CwEngineState.Idle, text, effective, depth, refusal,
+                    CwJobIds.IsValid(identity) ? identity : null);
+            }
         }
         if (refusal is not null)
         {
@@ -303,12 +316,8 @@ public sealed class CwEngine : BackgroundService
                     "cw.send.refused receiver={Receiver} reason={Reason} text={Text}",
                     receiver, refusal, Truncate(text));
             }
-            if (!quietRefusal)
-            {
-                PublishStatus(
-                    CwEngineState.Idle, text, effective, depth, refusal,
-                    CwJobIds.IsValid(identity) ? identity : null);
-            }
+            if (refusalStatus is not null)
+                EmitStatus(refusalSeq, refusalStatus);
         }
         return refusal;
     }
@@ -418,11 +427,10 @@ public sealed class CwEngine : BackgroundService
             // is in neither place, so HALT misses it and it keys.
             CwJob job;
             CancellationTokenSource jobCts;
-            int remaining;
             lock (_abortLock)
             {
                 if (!_jobs.Reader.TryRead(out job)) continue;
-                remaining = Interlocked.Decrement(ref _pendingJobs);
+                Interlocked.Decrement(ref _pendingJobs);
                 jobCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 _currentAbort = jobCts;
                 _currentJobId = job.JobId;
@@ -446,8 +454,8 @@ public sealed class CwEngine : BackgroundService
                 if (SupersededByAbort(job, jobCts.Token))
                     throw new OperationCanceledException(jobCts.Token);
                 refused = job.RawKeyDown
-                    ? !await PlayRawKeyAsync(job, remaining, jobCts.Token).ConfigureAwait(false)
-                    : !await PlayJobAsync(job, remaining, jobCts.Token).ConfigureAwait(false);
+                    ? !await PlayRawKeyAsync(job, jobCts.Token).ConfigureAwait(false)
+                    : !await PlayJobAsync(job, jobCts.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -462,9 +470,8 @@ public sealed class CwEngine : BackgroundService
                 endReason = droppedByMox
                     ? TxDroppedReason
                     : scopedCancel && !seqMoved ? CancelledJobReason : "aborted";
-                PublishStatus(
+                PublishStatusWithLiveDepth(
                     CwEngineState.Aborting, job.Text, job.Wpm,
-                    Volatile.Read(ref _pendingJobs),
                     endReason,
                     job.JobId);
                 TryReleaseMox(endReason, job.RemoteTxLeaseId);
@@ -494,8 +501,8 @@ public sealed class CwEngine : BackgroundService
             // Emit Idle once the queue actually drains. Mid-queue jobs roll
             // into the next iteration without a flicker. Sequenced with
             // Abort's status so a late Aborting cannot replace this Idle.
-            if (!refused && Volatile.Read(ref _pendingJobs) == 0)
-                PublishStatus(CwEngineState.Idle, string.Empty, 0, 0, endReason, job.JobId);
+            if (!refused)
+                PublishTerminalIdleIfDrained(endReason, job.JobId);
         }
     }
 
@@ -635,14 +642,14 @@ public sealed class CwEngine : BackgroundService
     }
 
     /// <returns>False when MOX was refused and nothing was keyed.</returns>
-    private async Task<bool> PlayJobAsync(CwJob job, int queueDepth, CancellationToken ct)
+    private async Task<bool> PlayJobAsync(CwJob job, CancellationToken ct)
     {
         if (SupersededByAbort(job, ct))
             throw new OperationCanceledException(ct);
         // A bound job whose TX receiver moved must return before this retune.
         // AlignLoForCwTx follows the receiver that owns TX now, so a queued
         // RX3 send would otherwise move the operator's new RX1.
-        if (RefuseBeforeTransmit(job, queueDepth, job.Text, job.Wpm))
+        if (RefuseBeforeTransmit(job, job.Text, job.Wpm))
             return false;
         // Before keying, force the hardware LO to the canonical CW offset
         // of the dial — eliminates CTUN drift so the carrier lands on the
@@ -666,15 +673,15 @@ public sealed class CwEngine : BackgroundService
         if (!TryCommitCarrier(job, ct, out var err))
         {
             _log.LogWarning("cw.mox.refused text={Text} reason={Err}", Truncate(job.Text), err);
-            PublishStatus(
-                CwEngineState.Idle, job.Text, job.Wpm, queueDepth,
+            PublishStatusWithLiveDepth(
+                CwEngineState.Idle, job.Text, job.Wpm,
                 err ?? "MOX refused", job.JobId);
             return false;
         }
         // Host CW now owns the air — disarm the P2 internal keyer so the
         // gateware doesn't self-key against this host-keyed send (#1032).
         _radio.SetHostCwKeying(true);
-        PublishStatus(CwEngineState.Sending, job.Text, job.Wpm, queueDepth, jobId: job.JobId);
+        PublishStatusWithLiveDepth(CwEngineState.Sending, job.Text, job.Wpm, jobId: job.JobId);
         var pump = new IqPump(_ring, ForwardToDuc, ResolveTxRateHz(snap), basebandHz);
         int rfLeadMs = ResolveRfLeadMs(_settings?.Get().RfDelayMs ?? CwSettingsStore.DefaultRfDelayMs);
         _log.LogInformation(
@@ -703,8 +710,8 @@ public sealed class CwEngine : BackgroundService
                         {
                             // Host keying is already armed and MOX is up.
                             TryReleaseMox(receiverRefusal, job.RemoteTxLeaseId);
-                            PublishStatus(
-                                CwEngineState.Idle, job.Text, job.Wpm, queueDepth, receiverRefusal, job.JobId);
+                            PublishStatusWithLiveDepth(
+                                CwEngineState.Idle, job.Text, job.Wpm, receiverRefusal, job.JobId);
                             return false;
                         }
                         throw new OperationCanceledException(ct);
@@ -744,8 +751,8 @@ public sealed class CwEngine : BackgroundService
                             _sidetone?.Up();
                         }
                         TryReleaseMox(chunkRefusal, job.RemoteTxLeaseId);
-                        PublishStatus(
-                            CwEngineState.Idle, job.Text, job.Wpm, queueDepth, chunkRefusal, job.JobId);
+                        PublishStatusWithLiveDepth(
+                            CwEngineState.Idle, job.Text, job.Wpm, chunkRefusal, job.JobId);
                         return false;
                     }
                     int n = Math.Min(pump.ChunkSamples, totalSamples - written);
@@ -785,13 +792,13 @@ public sealed class CwEngine : BackgroundService
     /// <paramref name="ct"/> cancellation or after <c>job.DurationMs</c>
     /// elapses, whichever comes first.
     /// </summary>
-    private async Task<bool> PlayRawKeyAsync(CwJob job, int queueDepth, CancellationToken ct)
+    private async Task<bool> PlayRawKeyAsync(CwJob job, CancellationToken ct)
     {
         if (SupersededByAbort(job, ct))
             throw new OperationCanceledException(ct);
         // Raw-key jobs are unbound today. The same guard still runs first so
         // a bound raw job cannot retune a receiver the operator has left.
-        if (RefuseBeforeTransmit(job, queueDepth, string.Empty, 0))
+        if (RefuseBeforeTransmit(job, string.Empty, 0))
             return false;
         // Same LO-align and baseband math as PlayJobAsync — keep them in
         // step so the carrier lands at the operator's dial regardless of
@@ -804,15 +811,15 @@ public sealed class CwEngine : BackgroundService
         if (!TryCommitCarrier(job, ct, out var err))
         {
             _log.LogWarning("cw.mox.refused keyer reason={Err}", err);
-            PublishStatus(
-                CwEngineState.Idle, string.Empty, 0, queueDepth,
+            PublishStatusWithLiveDepth(
+                CwEngineState.Idle, string.Empty, 0,
                 err ?? "MOX refused");
             return false;
         }
         // Host CW (raw keyer/logger) owns the air — disarm the P2 internal
         // keyer for the duration so the gateware doesn't self-key too (#1032).
         _radio.SetHostCwKeying(true);
-        PublishStatus(CwEngineState.Sending, "<keyer>", 0, queueDepth);
+        PublishStatusWithLiveDepth(CwEngineState.Sending, "<keyer>", 0);
         var pump = new IqPump(_ring, ForwardToDuc, ResolveTxRateHz(snap), basebandHz);
         _log.LogInformation(
             "cw.keyer.down txVfo={TxVfo} txHz={TxHz}Hz baseband={Bb}Hz rate={Rate}Hz durationMs={Dur} loRealigned={LoR}",
@@ -838,7 +845,7 @@ public sealed class CwEngine : BackgroundService
             if (rawRefusal is not null)
             {
                 TryReleaseMox(rawRefusal, job.RemoteTxLeaseId);
-                PublishStatus(CwEngineState.Idle, string.Empty, 0, queueDepth, rawRefusal);
+                PublishStatusWithLiveDepth(CwEngineState.Idle, string.Empty, 0, rawRefusal);
                 return false;
             }
             throw new OperationCanceledException(ct);
@@ -1163,18 +1170,42 @@ public sealed class CwEngine : BackgroundService
             CwJobIds.IsValid(jobId) ? jobId : null);
 
     /// <summary>
+    /// Publish with the queue depth read under the lock that claims the status
+    /// sequence. Every queue change (send, abort, scoped cancel, dequeue) runs
+    /// under that lock, so the depth is exact for this sequence number. A
+    /// depth read before the claim can be overtaken: an abort that drains the
+    /// queue and publishes Aborting(0) in between would leave this status
+    /// newest with a stale depth. An Idle with depth 0 is how the web
+    /// sequencer and TCI loggers learn nothing is waiting.
+    /// </summary>
+    private void PublishStatusWithLiveDepth(
+        CwEngineState state, string text, int wpm, string? reason = null, string? jobId = null)
+        => ClaimAndEmitStatus(state, text, wpm, depth: null, reason, jobId, onlyIfDrained: false);
+
+    /// <summary>
+    /// The worker's end-of-queue Idle. The empty-queue check and the claim
+    /// share the lock, so a send accepted after the check cannot be followed
+    /// by a claimed Idle(0).
+    /// </summary>
+    private void PublishTerminalIdleIfDrained(string? reason, string? jobId)
+        => ClaimAndEmitStatus(CwEngineState.Idle, string.Empty, 0, depth: 0, reason, jobId, onlyIfDrained: true);
+
+    /// <summary>
     /// Assign the next status sequence and emit it unless a newer status
     /// has already been claimed. Callers must not hold <see cref="_abortLock"/>.
+    /// A null <paramref name="depth"/> means the live queue depth.
     /// </summary>
-    private void PublishStatus(
-        CwEngineState state, string text, int wpm, int depth, string? reason = null, string? jobId = null)
+    private void ClaimAndEmitStatus(
+        CwEngineState state, string text, int wpm, int? depth, string? reason, string? jobId, bool onlyIfDrained)
     {
         long seq;
         CwEngineStatus status;
         lock (_abortLock)
         {
+            int pending = Volatile.Read(ref _pendingJobs);
+            if (onlyIfDrained && pending != 0) return;
             seq = ++_statusSeq;
-            status = MakeStatus(state, text, wpm, depth, reason, jobId);
+            status = MakeStatus(state, text, wpm, depth ?? pending, reason, jobId);
         }
         EmitStatus(seq, status);
     }
@@ -1227,13 +1258,13 @@ public sealed class CwEngine : BackgroundService
     /// does not read the radio. True means the caller already published the
     /// refusal and must not retune, key, or raise MOX.
     /// </summary>
-    private bool RefuseBeforeTransmit(CwJob job, int queueDepth, string text, int wpm)
+    private bool RefuseBeforeTransmit(CwJob job, string text, int wpm)
     {
         if (QueuedReceiverRefusal(job) is not { } refusal) return false;
         _log.LogInformation(
             "cw.send.refused receiver={Receiver} reason={Reason} text={Text}",
             job.Receiver, refusal, Truncate(text));
-        PublishStatus(CwEngineState.Idle, text, wpm, queueDepth, refusal, job.JobId);
+        PublishStatusWithLiveDepth(CwEngineState.Idle, text, wpm, refusal, job.JobId);
         return true;
     }
 

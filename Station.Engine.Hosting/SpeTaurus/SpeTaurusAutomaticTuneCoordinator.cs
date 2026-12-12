@@ -86,7 +86,7 @@ internal sealed class SpeTaurusAutomaticTuneCoordinator(
             // Taurus feature that preflight sends exactly one TUNE keystroke,
             // waits for the yellow indication, revalidates STANDBY, and only
             // then permits TxService to key RF.
-            var start = await carrier.SetAsync(true, tx, cancellationToken)
+            var start = await carrier.SetAsync(true, tx, cancellationToken, explicitAmplifierTune: true)
                 .ConfigureAwait(false);
             if (!start.Success)
                 return standby with

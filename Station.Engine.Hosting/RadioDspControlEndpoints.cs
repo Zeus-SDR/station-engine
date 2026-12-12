@@ -5,6 +5,8 @@ using Zeus.Protocol1;
 
 namespace Zeus.Server;
 
+internal sealed record PhysicalAdcAttenuationRequest(int? AttenuationDb);
+
 /// <summary>Maps sample-rate, gain, AGC, squelch, and RX/TX-leveling routes.</summary>
 public static class RadioDspControlEndpoints
 {
@@ -170,6 +172,20 @@ public static class RadioDspControlEndpoints
                 req.Enabled, req.AttackMs, req.ReleaseMs, req.MaxOffsetDb, req.MagnitudeSoftLimit);
             return Results.Ok(r.SetAdcProtection(req));
         });
+
+        endpoints.MapPut("/api/rx/adc-protection/{adc:int}/attenuation",
+            (int adc, PhysicalAdcAttenuationRequest req, RadioService r) =>
+            {
+                if (adc is < 0 or > 1)
+                    return Results.BadRequest(new { error = "Physical ADC must be 0 or 1" });
+                if (req.AttenuationDb is not int attenuationDb)
+                    return Results.BadRequest(new { error = "Attenuation in dB is required" });
+                if (!TryValidateAttenDb(attenuationDb, out var error))
+                    return Results.BadRequest(new { error });
+                var status = r.SetPhysicalAdcAttenuation(adc, new HpsdrAtten(attenuationDb));
+                return status is not null ? Results.Ok(status)
+                    : Results.Conflict(new { error = "This physical ADC can only be adjusted on a supported Protocol 2 radio while receiving" });
+            });
 
         endpoints.MapPost("/api/auto-agc", (AutoAgcSetRequest req, RadioService r) =>
         {

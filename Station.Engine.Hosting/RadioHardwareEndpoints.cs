@@ -149,17 +149,7 @@ public static class RadioHardwareEndpoints
         // right selectors from.
         // Antenna state is server-authoritative and NEVER enters StateDto.
         endpoints.MapGet("/api/radio/antenna", (RadioService radio, AntennaSettingsStore store) =>
-        {
-            var caps = BoardCapabilitiesTable.For(radio.EffectiveBoardKind, radio.EffectiveOrionMkIIVariant);
-            var bands = store.GetAll()
-                .Select(b => new AntennaBandDto(b.Band, b.TxAnt.ToString(), b.RxAnt.ToString(), b.RxAux.ToString()))
-                .ToArray();
-            return Results.Ok(new AntennaSettingsDto(
-                HasTxAntennaRelays: caps.HasTxAntennaRelays,
-                HasRxAntennaRelays: caps.HasRxAntennaRelays,
-                Bands: bands,
-                AvailableRxAux: AvailableRxAux(caps.RxAuxInputs)));
-        });
+            Results.Ok(GetAntennaSettings(radio, store)));
 
         // PUT one band's antenna selection. Capability-gated: 400 on a malformed
         // body / unknown band / unparseable antenna; 409 when the request asks
@@ -194,14 +184,23 @@ public static class RadioHardwareEndpoints
             if (rxAux != RxAuxInputSel.None && !RxAuxSupported(rxAux, caps.RxAuxInputs))
                 return Results.Conflict(new { error = $"board {radio.EffectiveBoardKind} does not expose RX-aux input {rxAux}" });
 
-            store.SetBand(req.Band, txAnt, rxAnt, rxAux);
+            if (!store.TrySetBand(req.Band, txAnt, rxAnt, rxAux))
+                return Results.Conflict(new { error = "ANT 2 is receive only" });
 
-            var bands = store.GetAll()
-                .Select(b => new AntennaBandDto(b.Band, b.TxAnt.ToString(), b.RxAnt.ToString(), b.RxAux.ToString()))
-                .ToArray();
-            return Results.Ok(new AntennaSettingsDto(
-                caps.HasTxAntennaRelays, caps.HasRxAntennaRelays, bands,
-                AvailableRxAux(caps.RxAuxInputs)));
+            return Results.Ok(GetAntennaSettings(radio, store));
+        });
+
+        endpoints.MapPut("/api/radio/antenna/ant2-receive-only",
+            (Ant2ReceiveOnlyRequest req, RadioService radio, AntennaSettingsStore store, TxService tx) =>
+        {
+            if (req.Enabled is not bool enabled)
+                return Results.BadRequest(new { error = "enabled required" });
+            bool applied = false;
+            if (!tx.TryRunWithTransmitIdle(() => applied = radio.TrySetAnt2ReceiveOnly(enabled), out _)
+                || !applied)
+                return Results.Conflict(new { error = "Unkey and turn off hardware CW break-in before changing the ANT 2 lockout." });
+
+            return Results.Ok(GetAntennaSettings(radio, store));
         });
 
         // ANAN-G2 / Saturn-class ADC options. Dither/random write Protocol-2
@@ -328,6 +327,16 @@ public static class RadioHardwareEndpoints
         return endpoints;
     }
 
+
+    private static AntennaSettingsDto GetAntennaSettings(RadioService radio, AntennaSettingsStore store)
+    {
+        var caps = BoardCapabilitiesTable.For(radio.EffectiveBoardKind, radio.EffectiveOrionMkIIVariant);
+        var bands = store.GetAll()
+            .Select(b => new AntennaBandDto(b.Band, b.TxAnt.ToString(), b.RxAnt.ToString(), b.RxAux.ToString()))
+            .ToArray();
+        return new AntennaSettingsDto(caps.HasTxAntennaRelays, caps.HasRxAntennaRelays,
+            bands, AvailableRxAux(caps.RxAuxInputs), Ant2ReceiveOnly: store.Ant2ReceiveOnly);
+    }
 
     private static HpsdrBoardKind? ParseBoardKind(string? raw)
     {

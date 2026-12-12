@@ -331,6 +331,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
         public volatile bool NativeFlushOnSilence;
         public readonly object MoxGate = new();
         public bool IsTxMonitor;
+        public bool IsPublicTxMonitor;
         // RX squelch config last applied via SetSquelch. Default off/adaptive
         // so a fresh channel matches Thetis (all squelch off) while the UI
         // defaults to the server-side noise-floor gate once enabled.
@@ -724,6 +725,8 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
     private readonly object _monitorLock = new();
     private int? _monitorChannelId;
     private volatile bool _monitorRequested;
+    private bool _publicTransmitMonitorRequested;
+    private int _publicTransmitMonitorChannelId = -1;
     private RxaMode _monitorMode = RxaMode.USB;
     private int _monitorFilterLow = 150;
     private int _monitorFilterHigh = 2850;
@@ -959,7 +962,9 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
     public int OpenRxDisplayChannel(int sampleRateHz, int pixelWidth) =>
         OpenChannelCore(sampleRateHz, pixelWidth, displayOnly: true);
 
-    private int OpenChannelCore(int sampleRateHz, int pixelWidth, bool displayOnly = false, bool isTxMonitor = false)
+    private int OpenChannelCore(
+        int sampleRateHz, int pixelWidth, bool displayOnly = false,
+        bool isTxMonitor = false, bool isPublicTxMonitor = false)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (pixelWidth <= 0) throw new ArgumentOutOfRangeException(nameof(pixelWidth));
@@ -1075,6 +1080,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
                 Generation = Interlocked.Increment(ref _channelGeneration),
                 IsDisplayOnly = displayOnly,
                 IsTxMonitor = isTxMonitor,
+                IsPublicTxMonitor = isPublicTxMonitor,
                 SampleRateHz = sampleRateHz,
                 PixelWidth = pixelWidth,
                 SnrAnalyzerId = snrAnalyzerId,
@@ -1186,7 +1192,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
         int? monitorId = _monitorChannelId;
         foreach (var kv in _channels)
         {
-            if (monitorId == kv.Key) continue;
+            if (monitorId == kv.Key || kv.Key == Volatile.Read(ref _publicTransmitMonitorChannelId)) continue;
             var state = kv.Value;
             if (state.IsDisplayOnly) continue;
             if (state.Stopped) continue;
@@ -1315,7 +1321,12 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
 
     public void FeedIq(int channelId, ReadOnlySpan<double> interleavedIqSamples)
     {
-        if (!_channels.TryGetValue(channelId, out var state)) return;
+        if (_channels.TryGetValue(channelId, out var state))
+            FeedIq(state, interleavedIqSamples);
+    }
+
+    private void FeedIq(ChannelState state, ReadOnlySpan<double> interleavedIqSamples)
+    {
         if (state.Stopped) return;
 
         int offset = 0;
@@ -2837,6 +2848,14 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
         {
             EnsureMonitorChannelOpen();
         }
+        if (_publicTransmitMonitorRequested)
+        {
+            lock (_monitorLock)
+            {
+                if (_publicTransmitMonitorRequested && _publicTransmitMonitorChannelId < 0)
+                    Volatile.Write(ref _publicTransmitMonitorChannelId, OpenTransmitMonitorChannel(publicMonitor: true));
+            }
+        }
         return txaIdForReturn;
     }
 
@@ -3891,6 +3910,11 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
                 SetMode(monId, mode);
                 ApplyTxMonitorAgc(monId, mapped);
             }
+            if (_publicTransmitMonitorChannelId >= 0)
+            {
+                SetMode(_publicTransmitMonitorChannelId, mode);
+                ApplyTxMonitorAgc(_publicTransmitMonitorChannelId, mapped);
+            }
         }
         _log.LogInformation("wdsp.setTxMode mode={Mode}", mapped);
     }
@@ -4032,7 +4056,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
             foreach (var id in _channels.Keys)
             {
                 if (_isolatedChannels.ContainsKey(id)) continue;
-                ApplyFmRx(id, clean, id == monitorId);
+                ApplyFmRx(id, clean, id == monitorId || id == Volatile.Read(ref _publicTransmitMonitorChannelId));
             }
         });
         var caps = FmCaps;
@@ -4311,6 +4335,8 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
             {
                 SetFilter(monId, lowHz, highHz);
             }
+            if (_publicTransmitMonitorChannelId >= 0)
+                SetFilter(_publicTransmitMonitorChannelId, lowHz, highHz);
         }
         _log.LogInformation("wdsp.setTxFilter low={Low} high={High}", lowHz, highHz);
     }
@@ -4525,38 +4551,84 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
         lock (_monitorLock)
         {
             if (_monitorChannelId is not null) return;
-            int iqRate;
-            lock (_txaLock)
-            {
-                if (_txaChannelId is null) return;
-                iqRate = _txaOutputRateHz;
-            }
-            // PixelWidth=1024 is plenty for the analyzer that OpenChannel
-            // creates. The analyzer output is never read for the monitor
-            // channel; we keep it allocated so RunWorker's Spectrum0 call
-            // doesn't crash on an unallocated slot. Cost: a few KB of FFT
-            // state per engine — negligible.
-            int id;
-            try
-            {
-                id = OpenChannelCore(iqRate, pixelWidth: 1024, isTxMonitor: true);
-            }
-            catch (Exception ex)
-            {
-                _log.LogError(ex, "wdsp.openMonitorChannel failed iqRate={Rate}", iqRate);
-                return;
-            }
-            // Sync mode + filter to current TX state. SetMode also clears the
-            // audio ring so the first preview block starts from silence.
+            int id = OpenTransmitMonitorChannel();
+            if (id < 0) return;
+            _monitorMode = _txCurrentMode;
+            _monitorChannelId = id;
+        }
+    }
+
+    // Share the existing monitor demodulation setup. Each monitor has its own RXA
+    // so public audio can only contain the committed egress stream, even with
+    // the local monitor running unkeyed preview.
+    private int OpenTransmitMonitorChannel(bool publicMonitor = false)
+    {
+        int iqRate;
+        lock (_txaLock)
+        {
+            if (_txaChannelId is null) return -1;
+            iqRate = _txaOutputRateHz;
+        }
+
+        int id = -1;
+        try
+        {
+            id = OpenChannelCore(iqRate, pixelWidth: 1024, isTxMonitor: true, isPublicTxMonitor: publicMonitor);
             SetMode(id, MapRxaToRxMode(_txCurrentMode));
             SetFilter(id, _monitorFilterLow, _monitorFilterHigh);
             ApplyTxMonitorAgc(id, _txCurrentMode);
-            _monitorMode = _txCurrentMode;
-            _monitorChannelId = id;
             _log.LogInformation(
                 "wdsp.openMonitorChannel id={Id} iqRate={Rate} mode={Mode} filter=[{Lo},{Hi}]",
                 id, iqRate, _txCurrentMode, _monitorFilterLow, _monitorFilterHigh);
+            return id;
         }
+        catch (Exception ex)
+        {
+            if (id >= 0) CloseChannel(id);
+            _log.LogError(ex, "wdsp.openMonitorChannel failed iqRate={Rate}", iqRate);
+            return -1;
+        }
+    }
+
+    public void SetPublicTransmitMonitorDemand(bool demand)
+    {
+        if (_disposed != 0 || demand == Volatile.Read(ref _publicTransmitMonitorRequested)) return;
+        lock (_monitorLock)
+        {
+            if (demand == _publicTransmitMonitorRequested) return;
+            Volatile.Write(ref _publicTransmitMonitorRequested, demand);
+            if (demand)
+                Volatile.Write(ref _publicTransmitMonitorChannelId, OpenTransmitMonitorChannel(publicMonitor: true));
+            else
+            {
+                int id = Interlocked.Exchange(ref _publicTransmitMonitorChannelId, -1);
+                if (id >= 0) CloseChannel(id);
+            }
+        }
+    }
+
+    public void FeedPublicTransmitIq(ReadOnlySpan<float> iqInterleaved)
+    {
+        int id = Volatile.Read(ref _publicTransmitMonitorChannelId);
+        if (id < 0) return;
+        // Split bounded writes and pin the exact channel state for this block so
+        // a native slot reused after a demand change can't receive old TX IQ.
+        if (!_channels.TryGetValue(id, out var channel) || !channel.IsPublicTxMonitor) return;
+        Span<double> samples = stackalloc double[2048];
+        while (!iqInterleaved.IsEmpty)
+        {
+            int count = Math.Min(iqInterleaved.Length, samples.Length);
+            for (int i = 0; i < count; i++)
+                samples[i] = iqInterleaved[i];
+            FeedIq(channel, samples[..count]);
+            iqInterleaved = iqInterleaved[count..];
+        }
+    }
+
+    public int ReadPublicTransmitAudio(Span<float> output)
+    {
+        int id = Volatile.Read(ref _publicTransmitMonitorChannelId);
+        return id < 0 ? 0 : ReadAudio(id, output);
     }
 
     private void ApplyTxMonitorAgc(int id, RxaMode mode)
@@ -6097,34 +6169,37 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost, IExt
                     }
                 }
 
-                // Deliver audio to the ring BEFORE taking AnalyzerLock. PushAudio
-                // only touches AudioGate + audio[]; it has no dependency on
-                // Spectrum0. Keeping it here means a SetZoom / SetRxDisplayFastAttack
-                // holding AnalyzerLock (heavy SetAnalyzer rebuild on zoom, tau
-                // reconfig on pan) cannot stall audio delivery — the ring keeps
-                // draining while the worker waits its turn to write spectrum.
-                // Empirical fix for HL2 panadapter sideband mirror: conjugate the
-                // IQ stream fed to the analyzer (I unchanged, Q negated). Audio
-                // path keeps the original IQ so demod stays correct. Without this
-                // the displayed spectrum appears flipped about the carrier (USB
-                // energy shows left of carrier, LSB shows right) despite audio
-                // and the synthetic-IQ orientation test both being correct.
-                for (int i = 0; i < frame.Length; i += 2)
+                if (!state.IsPublicTxMonitor)
                 {
-                    spectrumIq[i] = frame[i];
-                    spectrumIq[i + 1] = -frame[i + 1];
+                    // Deliver audio to the ring BEFORE taking AnalyzerLock. PushAudio
+                    // only touches AudioGate + audio[]; it has no dependency on
+                    // Spectrum0. Keeping it here means a SetZoom / SetRxDisplayFastAttack
+                    // holding AnalyzerLock (heavy SetAnalyzer rebuild on zoom, tau
+                    // reconfig on pan) cannot stall audio delivery — the ring keeps
+                    // draining while the worker waits its turn to write spectrum.
+                    // Empirical fix for HL2 panadapter sideband mirror: conjugate the
+                    // IQ stream fed to the analyzer (I unchanged, Q negated). Audio
+                    // path keeps the original IQ so demod stays correct. Without this
+                    // the displayed spectrum appears flipped about the carrier (USB
+                    // energy shows left of carrier, LSB shows right) despite audio
+                    // and the synthetic-IQ orientation test both being correct.
+                    for (int i = 0; i < frame.Length; i += 2)
+                    {
+                        spectrumIq[i] = frame[i];
+                        spectrumIq[i + 1] = -frame[i + 1];
+                    }
+                    // Analyzer input side: paired with GetPixels under the same
+                    // lock, so SetZoom can rebuild bin mapping without a half-
+                    // written state being observed.
+                    lock (state.AnalyzerLock)
+                    {
+                        NativeMethods.Spectrum0(state.SpectrumRun, state.Id, 0, 0, ref spectrumIq[0]);
+                        NativeMethods.Spectrum0(state.SpectrumRun, state.SnrAnalyzerId, 0, 0, ref spectrumIq[0]);
+                    }
+                    // The analyzer now has a snapped pixel buffer; GetPixels is safe.
+                    state.AnalyzerHasSnapped = true;
+                    state.SnrAnalyzerHasSnapped = true;
                 }
-                // Analyzer input side: paired with GetPixels under the same
-                // lock, so SetZoom can rebuild bin mapping without a half-
-                // written state being observed.
-                lock (state.AnalyzerLock)
-                {
-                    NativeMethods.Spectrum0(state.SpectrumRun, state.Id, 0, 0, ref spectrumIq[0]);
-                    NativeMethods.Spectrum0(state.SpectrumRun, state.SnrAnalyzerId, 0, 0, ref spectrumIq[0]);
-                }
-                // The analyzer now has a snapped pixel buffer; GetPixels is safe.
-                state.AnalyzerHasSnapped = true;
-                state.SnrAnalyzerHasSnapped = true;
                 state.FreeFrames.Enqueue(frame);
 
                 long frameTicks = System.Diagnostics.Stopwatch.GetTimestamp() - frameStart;

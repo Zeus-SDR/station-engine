@@ -15,8 +15,8 @@ namespace Zeus.Server;
 // Persists the subset of RadioService state that no dedicated store covers:
 // active mode/VFO, RX/TX filter bounds, master volume, TX mic gain, TX
 // Leveler max gain, display zoom, auto-ATT/AGC toggles, PRE, user-baseline
-// attenuator, manual notches, the per-mode-family filter memory slots, and the
-// PureSignal panel's "Monitor PA output" display-source preference.
+// attenuator, RX diversity, manual notches, the per-mode-family filter memory
+// slots, and the PureSignal panel's "Monitor PA output" display-source preference.
 //
 // Not persisted here — handled elsewhere or intentionally ephemeral:
 //   AgcTopDb, Nr, Cfc       → DspSettingsStore
@@ -161,6 +161,13 @@ public sealed class RadioStateEntry
     public int? Adc0AttenBaselineDb { get; set; }
     public int? Adc1AttenBaselineDb { get; set; }
     public bool AutoAgcEnabled { get; set; }
+    // Null Enabled marks snapshots created before diversity settings were saved.
+    public bool? DiversityEnabled { get; set; }
+    public double? DiversityGain { get; set; }
+    public double? DiversityPhaseDeg { get; set; }
+    public int? DiversitySourceRx { get; set; }
+    public int? DiversityReferenceRx { get; set; }
+    public DiversityOutput? DiversityOutput { get; set; }
     public bool RxLevelerEnabled { get; set; }
     public RxLevelerMode RxLevelerMode { get; set; } = RxLevelerMode.Auto;
     public double RxLevelerTargetRmsDb { get; set; } = RxLevelerConfig.DefaultTargetRmsDb;
@@ -230,6 +237,9 @@ public sealed class RadioStateEntry
     // toggle returned (operator request, 2026-06-13). Older rows missing it
     // hydrate to false (classic "radio follows the dial").
     public long RadioLoHz { get; set; }
+    // Existing snapshots default to ADC0 for both receiver assignments.
+    public byte Rx1AdcSource { get; set; }
+    public byte Rx2AdcSource { get; set; }
     public bool Rx2Enabled { get; set; }
     public long VfoBHz { get; set; } = 14_200_000;
     public RxMode ModeB { get; set; } = RxMode.USB;

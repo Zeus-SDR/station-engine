@@ -47,7 +47,7 @@ using Zeus.Contracts;
 
 namespace Zeus.Server;
 
-// Per-band last-used (hz, mode). Lives in the unencrypted station-engine.db
+// Per-band last-used frequency and radio settings. Lives in the unencrypted station-engine.db
 // beside the product preferences database.
 public sealed class BandMemoryStore : IDisposable
 {
@@ -155,6 +155,52 @@ public sealed class BandMemoryStore : IDisposable
             entry.RitHz = memory.RitHz;
             entry.XitEnabled = memory.XitEnabled;
             entry.XitHz = memory.XitHz;
+            entry.UpdatedUtc = DateTime.UtcNow;
+            _entries.Upsert(entry);
+        }
+    }
+
+    public DiversityConfig? GetDiversity(string band)
+    {
+        var entry = _entries.FindOne(x => x.Band == band);
+        if (entry?.DiversityEnabled is not bool enabled) return null;
+        return new(
+            Enabled: enabled,
+            Gain: entry.DiversityGain is double gain && double.IsFinite(gain) ? Math.Clamp(gain, 0, 5) : 1,
+            PhaseDeg: entry.DiversityPhaseDeg is double phase && double.IsFinite(phase)
+                ? Math.Clamp(phase, -180, 180) : 0,
+            ReferenceRx: entry.DiversityReferenceRx == 1 ? 1 : 0,
+            Output: entry.DiversityOutput is DiversityOutput output && Enum.IsDefined(output)
+                ? output : DiversityOutput.Combined);
+    }
+
+    internal DiversityAttenuationPair? GetDiversityAttenuation(string band)
+    {
+        var entry = _entries.FindOne(x => x.Band == band);
+        // Legacy rows have no physical pair. Never mix half a saved pair
+        // with an attenuation inherited from another band.
+        return entry?.DiversityAdc0Db is int a and >= 0 and <= 31
+            && entry.DiversityAdc1Db is int b and >= 0 and <= 31 ? new(a, b) : null;
+    }
+
+    public void SetDiversity(string band, DiversityConfig config) => SetDiversity(band, config, null);
+
+    internal void SetDiversity(string band, DiversityConfig config, DiversityAttenuationPair? pair)
+    {
+        lock (_mutationSync)
+        {
+            var entry = _entries.FindOne(x => x.Band == band)
+                ?? new BandMemoryEntry { Band = band };
+            entry.DiversityEnabled = config.Enabled;
+            entry.DiversityGain = config.Gain;
+            entry.DiversityPhaseDeg = config.PhaseDeg;
+            entry.DiversityReferenceRx = config.ReferenceRx;
+            entry.DiversityOutput = config.Output;
+            if (pair is { } baselines)
+            {
+                entry.DiversityAdc0Db = baselines.Adc0;
+                entry.DiversityAdc1Db = baselines.Adc1;
+            }
             entry.UpdatedUtc = DateTime.UtcNow;
             _entries.Upsert(entry);
         }
@@ -436,6 +482,14 @@ public sealed class BandMemoryEntry
     // Only the on/off choice is per band; thresholds remain station-wide.
     // Null distinguishes legacy rows from an explicit remembered off choice.
     public bool? SquelchEnabled { get; set; }
+    // Null distinguishes a legacy or unconfigured band from remembered off.
+    public bool? DiversityEnabled { get; set; }
+    public double? DiversityGain { get; set; }
+    public double? DiversityPhaseDeg { get; set; }
+    public int? DiversityReferenceRx { get; set; }
+    public DiversityOutput? DiversityOutput { get; set; }
+    public int? DiversityAdc0Db { get; set; }
+    public int? DiversityAdc1Db { get; set; }
     // Per-band RX1 signed bandpass edges (#179). Null on rows persisted before
     // #179 shipped; RadioService.RestoreBandFilter leaves the current filter
     // alone in that case.

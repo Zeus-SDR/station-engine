@@ -43,8 +43,10 @@ public sealed class AntennaSettingsStore : IDisposable
     private readonly Zeus.Data.SharedLiteDatabase.Lease _dbLease;
     private readonly LiteDatabase _db;
     private readonly ILiteCollection<AntennaBandEntry> _bands;
+    private readonly ILiteCollection<BsonDocument> _options;
     private readonly ILogger<AntennaSettingsStore> _log;
     private readonly object _sync = new();
+    private bool _ant2ReceiveOnly;
 
     // Fired on any write so RadioService can re-push the active band's antenna
     // to the live client on the next recompute, same pattern as PaSettingsStore.
@@ -61,6 +63,8 @@ public sealed class AntennaSettingsStore : IDisposable
         _dbLease = Zeus.Data.SharedLiteDatabase.Acquire(dbPath);
         _db = _dbLease.Database;
         _bands = _db.GetCollection<AntennaBandEntry>("antenna_bands");
+        _options = _db.GetCollection("antenna_options");
+        _ant2ReceiveOnly = _options.FindById(1)?["enabled"].AsBoolean == true;
         _bands.EnsureIndex(x => x.Band, unique: true);
 
         _log.LogInformation("AntennaSettingsStore initialized at {Path}", dbPath);
@@ -77,7 +81,7 @@ public sealed class AntennaSettingsStore : IDisposable
             var e = _bands.FindOne(x => x.Band == band);
             return e is null
                 ? new AntennaBandSelection(band, HpsdrAntenna.Ant1, HpsdrAntenna.Ant1, RxAuxInputSel.None)
-                : new AntennaBandSelection(band, ClampAnt(e.TxAnt), ClampAnt(e.RxAnt), ClampAux(e.RxAux));
+                : new AntennaBandSelection(band, ResolveTxAntenna(e.TxAnt), ClampAnt(e.RxAnt), ClampAux(e.RxAux));
         }
     }
 
@@ -92,14 +96,44 @@ public sealed class AntennaSettingsStore : IDisposable
             var existing = _bands.FindAll().ToDictionary(e => e.Band, e => e);
             return BandUtils.HfBands
                 .Select(b => existing.TryGetValue(b, out var e)
-                    ? new AntennaBandSelection(b, ClampAnt(e.TxAnt), ClampAnt(e.RxAnt), ClampAux(e.RxAux))
+                    ? new AntennaBandSelection(b, ResolveTxAntenna(e.TxAnt), ClampAnt(e.RxAnt), ClampAux(e.RxAux))
                     : new AntennaBandSelection(b, HpsdrAntenna.Ant1, HpsdrAntenna.Ant1, RxAuxInputSel.None))
                 .Append(existing.TryGetValue(XvtrBand, out var xvtr)
-                    ? new AntennaBandSelection(XvtrBand, ClampAnt(xvtr.TxAnt), ClampAnt(xvtr.RxAnt), ClampAux(xvtr.RxAux))
+                    ? new AntennaBandSelection(XvtrBand, ResolveTxAntenna(xvtr.TxAnt), ClampAnt(xvtr.RxAnt), ClampAux(xvtr.RxAux))
                     : new AntennaBandSelection(XvtrBand, HpsdrAntenna.Ant1, HpsdrAntenna.Ant1, RxAuxInputSel.None))
                 .ToArray();
         }
     }
+
+    public bool Ant2ReceiveOnly
+    {
+        get { lock (_sync) return _ant2ReceiveOnly; }
+    }
+
+    internal void SetAnt2ReceiveOnly(bool enabled)
+    {
+        lock (_sync)
+        {
+            _options.Upsert(new BsonDocument { ["_id"] = 1, ["enabled"] = enabled });
+            _ant2ReceiveOnly = enabled;
+        }
+    }
+
+    internal HpsdrAntenna ResolveTxAntenna(HpsdrAntenna antenna)
+    {
+        lock (_sync) return ResolveTxAntenna((byte)antenna);
+    }
+
+    // Recheck under the settings lock at the live push. An older recompute
+    // may have captured ANT2 before the lockout was enabled.
+    internal void PushTxAntenna(HpsdrAntenna antenna, Action<HpsdrAntenna> push)
+    {
+        lock (_sync) push(ResolveTxAntenna((byte)antenna));
+    }
+
+    private HpsdrAntenna ResolveTxAntenna(byte value) =>
+        value == (byte)HpsdrAntenna.Ant2 && _ant2ReceiveOnly
+            ? HpsdrAntenna.Ant1 : ClampAnt(value);
 
     public static bool IsConfigurableBand(string band) =>
         BandUtils.HfBands.Contains(band) || string.Equals(band, XvtrBand, StringComparison.Ordinal);
@@ -116,9 +150,15 @@ public sealed class AntennaSettingsStore : IDisposable
     /// hydrate RxAux as 0 = None.</summary>
     public void SetBand(string band, HpsdrAntenna txAnt, HpsdrAntenna rxAnt, RxAuxInputSel rxAux)
     {
-        if (!IsConfigurableBand(band)) return;
+        TrySetBand(band, txAnt, rxAnt, rxAux);
+    }
+
+    internal bool TrySetBand(string band, HpsdrAntenna txAnt, HpsdrAntenna rxAnt, RxAuxInputSel rxAux)
+    {
+        if (!IsConfigurableBand(band)) return false;
         lock (_sync)
         {
+            if (txAnt == HpsdrAntenna.Ant2 && _ant2ReceiveOnly) return false;
             var existing = _bands.FindOne(x => x.Band == band);
             if (existing is null)
             {
@@ -141,6 +181,7 @@ public sealed class AntennaSettingsStore : IDisposable
             }
         }
         Changed?.Invoke();
+        return true;
     }
 
     // Defensive clamp on read — a corrupt / out-of-range byte resolves to ANT1

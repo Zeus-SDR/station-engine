@@ -1025,13 +1025,16 @@ public sealed class StreamingHub : IDisposable, IAsyncDisposable
     // shares the byte[]), one `new byte[total]` per broadcast is both cheaper
     // and simpler. perf(server) follow-up to docs/performance_tuning.md.
 
-    public void Broadcast(in DisplayFrame frame)
+    public void Broadcast(in DisplayFrame frame) => Broadcast(frame, frame);
+
+    // Operator calibration must not change the public listener's display domain.
+    public void Broadcast(in DisplayFrame frame, in DisplayFrame listenerFrame)
     {
         // Listener tap first (RX1 only), before the operator-demand early return,
         // so listeners are served when no operator panadapter is mounted.
         if (frame.RxId == 0 && Volatile.Read(ref _listenerTap) is { WantsOperatorView: true } tap)
         {
-            try { tap.OfferDisplayFrame(in frame); }
+            try { tap.OfferDisplayFrame(in listenerFrame); }
             catch (Exception ex) { _log.LogDebug(ex, "listener feed tap threw (display)"); }
         }
 

@@ -77,10 +77,10 @@ public sealed class TciServer : IHostedService, IDisposable
     private readonly TransverterSettingsStore _transverterSettings;
     private readonly LayoutStore _layouts;
     private readonly ILoggerFactory _loggerFactory;
-    // Tracks the previous CW engine state so we only emit cw_macros_empty
-    // on the Sending → Idle transition (i.e. when the queue actually
-    // drained), not on every Idle-stays-Idle status broadcast.
-    private CwEngineState _lastCwState = CwEngineState.Idle;
+    // Whether the CW keyer had work (playing, aborting, or a message waiting)
+    // at the last engine status, so cw_macros_empty fires once per drain and
+    // not on every Idle-stays-Idle status broadcast. See CwQueueDrained.
+    private bool _cwQueueBusy;
 
     private readonly ConcurrentDictionary<Guid, TciSession> _clients = new();
     private bool _subscribed;
@@ -534,14 +534,26 @@ public sealed class TciServer : IHostedService, IDisposable
         // Per the ExpertSDR3 TCI 2.0 spec, cw_macros_empty notifies clients
         // that the keyer / macro queue has drained — used by contest loggers
         // to know when a CQ macro finished so they can start a listening
-        // window. The engine raises Idle whenever the queue hits zero (in
-        // PR zeus-drf), so we just edge-detect Sending → Idle and forward.
-        var prev = _lastCwState;
-        _lastCwState = status.State;
-        if (prev != CwEngineState.Idle && status.State == CwEngineState.Idle && status.QueueDepth == 0)
+        // window. Engine statuses are emitted one at a time (CwEngine holds
+        // its emit lock while notifying), so the busy flag needs no lock.
+        if (CwQueueDrained(ref _cwQueueBusy, status))
         {
             Broadcast(TciProtocol.Command("cw_macros_empty"));
         }
+    }
+
+    /// <summary>
+    /// The cw_macros_empty edge: the keyer had work and now has none. Work is
+    /// any non-Idle state or a queued message. A refusal mid-queue is Idle
+    /// with messages still waiting, so it keeps the queue busy, and the drain
+    /// is reported when the last message finishes, aborts or is refused,
+    /// even if the status before it was already Idle.
+    /// </summary>
+    internal static bool CwQueueDrained(ref bool queueBusy, CwEngineStatus status)
+    {
+        bool wasBusy = queueBusy;
+        queueBusy = status.State != CwEngineState.Idle || status.QueueDepth > 0;
+        return wasBusy && !queueBusy;
     }
 
     /// <summary>

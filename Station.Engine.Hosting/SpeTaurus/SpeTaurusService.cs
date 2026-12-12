@@ -32,7 +32,8 @@ public sealed record SpeTaurusConfig(
     string ExpertServerUrl = "",
     int TuneArmTimeoutMs = 2000,
     bool RemotePowerEnabled = false,
-    int RemotePowerOnTimeoutMs = 15000);
+    int RemotePowerOnTimeoutMs = 15000,
+    bool BypassAutoTune = false);
 
 internal sealed record SpeTaurusStatus(
     bool Enabled,
@@ -255,9 +256,9 @@ internal sealed class SpeTaurusService : IAsyncDisposable
             cancellationToken);
     }
 
-    internal Task<SpeTaurusStatus> TuneAsync(CancellationToken cancellationToken) =>
+    internal Task<SpeTaurusStatus> TuneAsync(CancellationToken cancellationToken, bool armTuner = true) =>
         ExecuteCommandAsync(
-            SpeCommand.Tune,
+            armTuner ? SpeCommand.Tune : null,
             allowAlarmedStandby: false,
             requireStandby: true,
             _ => false,
@@ -378,7 +379,7 @@ internal sealed class SpeTaurusService : IAsyncDisposable
     }
 
     private async Task<SpeTaurusStatus> ExecuteCommandAsync(
-        SpeCommand command,
+        SpeCommand? command,
         bool allowAlarmedStandby,
         bool requireStandby,
         Func<SpeAmplifierStatus, bool> alreadySatisfied,
@@ -404,7 +405,7 @@ internal sealed class SpeTaurusService : IAsyncDisposable
                 return Reject($"Control is blocked by amplifier alarm {before.AlarmCode}: {before.Alarm}");
             if (requireStandby && before.Operate)
                 return Reject("ATU tune is blocked while the amplifier is in OP/OPERATE. Put it in STANDBY first.");
-            if (alreadySatisfied(before)) return Status();
+            if (command is null || alreadySatisfied(before)) return Status();
 
             // Recheck the active configuration immediately before the one
             // non-idempotent write so a concurrent disable closes the path.
@@ -413,9 +414,9 @@ internal sealed class SpeTaurusService : IAsyncDisposable
 
             var transport = _transport ?? throw new IOException("Transport is not connected.");
             writeAttempted = true;
-            await transport.WriteAsync(SpeProtocol.EncodeCommand(command), featureIo.Token)
+            await transport.WriteAsync(SpeProtocol.EncodeCommand(command.Value), featureIo.Token)
                 .ConfigureAwait(false);
-            var responseStatus = await WaitForCommandResponseLockedAsync(command, config, featureIo.Token)
+            var responseStatus = await WaitForCommandResponseLockedAsync(command.Value, config, featureIo.Token)
                 .ConfigureAwait(false);
             var after = responseStatus
                 ?? await RequestStatusLockedAsync(config, featureIo.Token).ConfigureAwait(false);

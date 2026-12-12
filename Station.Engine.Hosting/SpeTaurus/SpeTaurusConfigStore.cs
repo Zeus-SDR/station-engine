@@ -47,7 +47,8 @@ internal sealed class SpeTaurusConfigStore : IDisposable
                 ExpertServerUrl: entry.ExpertServerUrl,
                 TuneArmTimeoutMs: entry.TuneArmTimeoutMs,
                 RemotePowerEnabled: entry.RemotePowerEnabled,
-                RemotePowerOnTimeoutMs: entry.RemotePowerOnTimeoutMs);
+                RemotePowerOnTimeoutMs: entry.RemotePowerOnTimeoutMs,
+                BypassAutoTune: entry.BypassAutoTune);
         }
     }
 
@@ -72,6 +73,7 @@ internal sealed class SpeTaurusConfigStore : IDisposable
             entry.TuneArmTimeoutMs = config.TuneArmTimeoutMs;
             entry.RemotePowerEnabled = config.RemotePowerEnabled;
             entry.RemotePowerOnTimeoutMs = config.RemotePowerOnTimeoutMs;
+            entry.BypassAutoTune = config.BypassAutoTune;
             entry.UpdatedUtc = DateTime.UtcNow;
             if (entry.Id == 0) _entries.Insert(entry);
             else _entries.Update(entry);
@@ -100,5 +102,6 @@ internal sealed class SpeTaurusConfigEntry
     public int TuneArmTimeoutMs { get; set; } = 2000;
     public bool RemotePowerEnabled { get; set; }
     public int RemotePowerOnTimeoutMs { get; set; } = 15000;
+    public bool BypassAutoTune { get; set; }
     public DateTime UpdatedUtc { get; set; }
 }

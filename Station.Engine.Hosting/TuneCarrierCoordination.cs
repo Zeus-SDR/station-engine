@@ -21,7 +21,8 @@ internal readonly record struct AmplifierTunePreflightResult(
 /// </summary>
 internal interface IAmplifierTunePreflight
 {
-    Task<AmplifierTunePreflightResult> PrepareAsync(CancellationToken cancellationToken);
+    Task<AmplifierTunePreflightResult> PrepareAsync(
+        CancellationToken cancellationToken, bool explicitAmplifierTune = false);
 }
 
 internal readonly record struct TuneCarrierCommandResult(
@@ -49,7 +50,8 @@ internal sealed class TuneCarrierCommandCoordinator(
         bool on,
         TxService tx,
         CancellationToken cancellationToken,
-        string? remoteTxLeaseId = null)
+        string? remoteTxLeaseId = null,
+        bool explicitAmplifierTune = false)
     {
         CancellationTokenSource? onCancellation = null;
         long generation;
@@ -83,12 +85,14 @@ internal sealed class TuneCarrierCommandCoordinator(
             // armed amplifier tuner back off by sending its momentary button a
             // second time.
             if (tx.IsTunOn)
-                return new(true, true, false);
+                return explicitAmplifierTune
+                    ? new(false, true, false, "Zeus TUN is already active. Turn it off before starting amplifier tuning.")
+                    : new(true, true, false);
 
             var completed = new List<AmplifierTunePreflightResult>(_amplifierPreflights.Count);
             foreach (var preflight in _amplifierPreflights)
             {
-                var result = await preflight.PrepareAsync(commandToken).ConfigureAwait(false);
+                var result = await preflight.PrepareAsync(commandToken, explicitAmplifierTune).ConfigureAwait(false);
                 if (!result.Ready)
                     return new(false, tx.IsTunOn, true,
                         result.Error ?? "The amplifier did not become ready for tuning.");

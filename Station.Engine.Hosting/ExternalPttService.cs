@@ -615,9 +615,10 @@ public sealed class ExternalPttService : IHostedService, IDisposable
         // takeover must restore ownership if it superseded a queued release;
         // otherwise the next real fall cannot unkey MOX. Foreign/UI intents
         // remain unclaimed.
-        if (_tx.IsMoxOn)
+        var owner = _tx.MoxOwnershipSnapshot();
+        if (owner.Keyed && !owner.PublicListener)
         {
-            if (_tx.MoxOwner == MoxSource.Hardware)
+            if (owner.Owner == MoxSource.Hardware)
             {
                 lock (_sync)
                 {
@@ -630,7 +631,7 @@ public sealed class ExternalPttService : IHostedService, IDisposable
 
         lock (_sync)
         {
-            // Reaching here means MOX is OFF (checked above). If we still hold
+            // MOX is off or belongs to a preemptible public listener. If we still hold
             // ownership, the earlier takeover was superseded before it applied
             // (its seq went stale in the queue) — re-queue rather than return,
             // or host MOX stays dark for the rest of the keyed period.

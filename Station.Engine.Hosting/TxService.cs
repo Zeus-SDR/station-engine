@@ -179,6 +179,73 @@ public sealed class TxService : IDisposable
         }
     }
 
+    private long _publicListenerMoxGeneration;
+    // Both are accessed only under _transitionSync.
+    private string? _publicListenerMoxLeaseId;
+    private bool _publicListenerReleaseUnconfirmed;
+
+    internal bool IsPublicListenerTransmitReserved => Volatile.Read(ref _publicListenerMoxGeneration) != 0;
+
+    internal bool IsPublicListenerMox => MoxOwnershipSnapshot().PublicListener;
+
+    internal (bool Keyed, MoxSource? Owner, bool PublicListener) MoxOwnershipSnapshot()
+    {
+        lock (_sync)
+            return (_moxOn, _moxOwner,
+                _moxOn && _moxOwner == MoxSource.ProductPlugin && IsPublicListenerTransmitReserved);
+    }
+
+    internal bool TrySetPublicListenerMox(string leaseId, long generation, out string? error)
+    {
+        lock (_transitionSync)
+        {
+            if (_publicListenerReleaseUnconfirmed)
+            {
+                error = "The prior public listener transmit release could not be confirmed.";
+                return false;
+            }
+            if (!HasPublicListenerVoiceMode(_radio.Snapshot()))
+            {
+                error = "public listener transmit requires the station's active TX receiver in a voice mode";
+                return false;
+            }
+
+            _publicListenerMoxLeaseId = leaseId;
+            Volatile.Write(ref _publicListenerMoxGeneration, generation);
+            bool granted = false;
+            try
+            {
+                granted = TrySetProductPluginMox(generation, out error);
+                return granted;
+            }
+            finally
+            {
+                if (!granted)
+                {
+                    _publicListenerMoxLeaseId = null;
+                    Volatile.Write(ref _publicListenerMoxGeneration, 0);
+                }
+            }
+        }
+    }
+
+    internal bool ConfirmPublicListenerRelease(string leaseId, out string? error)
+    {
+        lock (_transitionSync)
+        {
+            if (string.Equals(_publicListenerMoxLeaseId, leaseId, StringComparison.Ordinal))
+                ConvergeToSafeIdle(faultLatched: false, reason: "public listener release");
+
+            error = _publicListenerReleaseUnconfirmed
+                ? "Public listener transmit release could not be confirmed."
+                : null;
+            return error is null;
+        }
+    }
+
+    private bool HasPublicListenerVoiceMode(StateDto state) =>
+        IsVoiceTxMode(RadioFrequencyResolver.TxReceiver(state).Mode) && !_pipeline.IsFreeDvActive;
+
     private void ClearProductPluginTxChannelConstraint()
     {
         Volatile.Write(ref _productPluginTxChannelConstraint, null);
@@ -757,6 +824,13 @@ public sealed class TxService : IDisposable
             }
         }
         var state = _radio.Snapshot();
+        if (source == MoxSource.ProductPlugin
+            && Volatile.Read(ref _publicListenerMoxGeneration) != 0
+            && !HasPublicListenerVoiceMode(state))
+        {
+            error = "public listener transmit requires the station's active TX receiver in a voice mode";
+            return false;
+        }
         if (!_pipeline.IsPsTransitionReady || (state.PsEnabled && !_pipeline.IsPsArmApplied))
         {
             error = "PureSignal is still preparing or could not arm. Wait for it to finish or disarm PureSignal before transmitting.";
@@ -941,6 +1015,9 @@ public sealed class TxService : IDisposable
             throw new TransmitSafetyRejectedException(channel.OperatorText,
                 generation == 0 ? null : () => TripProductChannelIfCurrent(channel, generation));
         }
+        if (Volatile.Read(ref _publicListenerMoxGeneration) != 0
+            && RadioFrequencyResolver.TxReceiver(current).Mode != RadioFrequencyResolver.TxReceiver(proposed).Mode)
+            throw new TransmitSafetyRejectedException("Release public listener transmit before changing the TX mode.");
         if (!SafetyRelevantStateChanged(current, proposed)) return;
         // CAT may restore the receive dial after the radio wire has dropped
         // while post-wire DSP teardown is still serialized by _transitionSync.
@@ -1134,6 +1211,8 @@ public sealed class TxService : IDisposable
             _tunStartedAt = null;
             _moxOwner = null;
             _productPluginMoxGeneration = 0;
+            _publicListenerMoxLeaseId = null;
+            Volatile.Write(ref _publicListenerMoxGeneration, 0);
             _remoteTxLeaseId = null;
             _tunOwner = null;
             IsTwoToneOn = false;
@@ -1318,6 +1397,7 @@ public sealed class TxService : IDisposable
         // Per-step timings only for a real release; an idle converge (e.g. a
         // disconnect with nothing keyed) is not transmit history.
         var steps = releasedIntent is null ? null : new StringBuilder(160);
+        bool releasingPublicListener = _publicListenerMoxLeaseId is not null;
         bool failed = false;
         bool wireDropped = false;
         bool hostClearedEarly = false;
@@ -1413,6 +1493,9 @@ public sealed class TxService : IDisposable
         }
         if (!faultLatched)
             Safe("hardwareCw.rearm", () => _radio.SetHardwareCwSafetyBlocked(false));
+
+        if (releasingPublicListener || _publicListenerReleaseUnconfirmed)
+            _publicListenerReleaseUnconfirmed = failed || !wireDropped;
 
         long endTs = _stopwatchTicks();
         var teardownMs = TicksToMs(endTs - wireDroppedTs);
@@ -1582,15 +1665,21 @@ public sealed class TxService : IDisposable
             if (!on)
                 return TrySetMoxOffUnderTransitionLock(source, onPostWireIdle: null, out error);
 
+            // Also handle a listener key that won the race after the initial
+            // event above but before this local request acquired the TX lock.
+            if (source != MoxSource.ProductPlugin && IsPublicListenerMox)
+                TransmitRequested?.Invoke(source);
             if (!EvaluateAdmission(TransmitIntent.Mox, source, out error)) return false;
             lock (_sync)
             {
                 if (_activeIntent == TransmitIntent.Mox) { error = null; return true; }
             }
-            int preKeyMs = SourceArmsPreKey(source) ? _radio.EffectiveTxMoxPreKeyDelayMs : 0;
+            bool publicListener = source == MoxSource.ProductPlugin
+                && Volatile.Read(ref _publicListenerMoxGeneration) != 0;
+            int preKeyMs = SourceArmsPreKey(source) || publicListener ? _radio.EffectiveTxMoxPreKeyDelayMs : 0;
             var txState = _radio.Snapshot();
             var txMode = RadioFrequencyResolver.TxReceiver(txState).Mode;
-            bool armPreKey = preKeyMs > 0 && IsPreKeyVoiceMode(txState.Mode);
+            bool armPreKey = preKeyMs > 0 && IsPreKeyVoiceMode(publicListener ? txMode : txState.Mode);
             long preKeyDelayTicks = armPreKey ? DelayMsToStopwatchTicks(preKeyMs) : 0;
             long revision = NextTransitionRevision();
             _safety.AdmitExplicitRequest();
