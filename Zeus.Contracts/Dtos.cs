@@ -1736,8 +1736,7 @@ public sealed record StateDto(
     // instead of pushing its own localStorage default back over the wire.
     // Default 0 mirrors RadioService._drivePct seed.
     int DrivePct = 0,
-    // Station-wide ceiling for normal DRV and TUN. Persisted with radio state;
-    // carried here so every frontend sees the authoritative rail.
+    // Effective ceiling for DRV and TUN, including the transmit band's limit.
     // Default 100 preserves legacy state frames.
     int DriveMaxPct = 100,
     // Independent TUN drive slider 0..100. Same persistence pattern as
@@ -2004,7 +2003,13 @@ public sealed record StateDto(
     // the band convention (LSB below 10 MHz except 60 m). Every sideband
     // resolution, engine and display, reads this. Appended last; an older
     // producer omits it and means false (the band convention).
-    bool FreeDvForcesUsb = false);
+    bool FreeDvForcesUsb = false,
+
+    // The station ceiling and the independent limit for the active TX band.
+    // No band key means only the station ceiling applies.
+    int GlobalDriveMaxPct = 100,
+    string? DriveMaxBand = null,
+    int BandDriveMaxPct = 100);
 
 /// <summary>Canonical CW constants shared between backend and wire DTOs.
 /// Single source of truth — CwOffset (server-side) and StateDto both
@@ -2418,6 +2423,7 @@ public sealed record SplitFrequencySetRequest(int Receiver, long Hz);
 public sealed record DriveSetRequest(int Percent);
 
 public sealed record DriveMaxSetRequest(int Percent);
+public sealed record BandDriveMaxSetRequest(string Band, int Percent);
 
 /// <summary>TX pre-key (MOX) delay in milliseconds, 0..500. See
 /// <see cref="StateDto.TxMoxPreKeyDelayMs"/>.</summary>

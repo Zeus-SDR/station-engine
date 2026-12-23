@@ -53,4 +53,3 @@ extern int getRun_nnrbypass (NNRBYPASS b);
 extern double getBandwidth_nnrbypass (NNRBYPASS b);
 
 #endif
-

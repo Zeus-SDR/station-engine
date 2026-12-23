@@ -3,19 +3,18 @@
 This directory vendors the WDSP DSP engine (Warren Pratt, GPL-2.0-or-later) and builds it
 as a shared library that `Zeus.Dsp` loads via P/Invoke.
 
-Source baseline: **WDSP 2.11 (upstream revision 2.1.1)** (Warren Pratt) plus a
-`linux_port.{c,h}` portability shim and `#ifdef _WIN32` guards to get WDSP off
-MSVC. Thetis's own WDSP tree is MSVC-only and is **not** suitable as an
-upstream.
+The source baseline is Warren Pratt's **WDSP 2.2.0** from TAPR. Zeus uses
+the upstream Windows and POSIX platform layer with the local extensions
+listed in [ZEUS-PATCHES.md](wdsp/ZEUS-PATCHES.md).
 
 Layout:
 
 ```
 native/
-  wdsp/                  # vendored WDSP 2.11 .c/.h
+  wdsp/                  # vendored WDSP 2.2.0 .c/.h
   wdsp/stubs/nr3/        # no-op rnnr_stub.c + rnnoise.h (used when WDSP_WITH_NR3=OFF)
   wdsp/stubs/nr4/        # no-op sbnr_stub.c + specbleach_adenoiser.h (used when WDSP_WITH_NR4=OFF)
-  wdsp/wdsp_export.h     # WDSP_EXPORT visibility macro (replaces PORT)
+  wdsp/wdsp_platform.h   # platform definitions and PORT visibility
   wdsp/CMakeLists.txt    # the real build
   libspecbleach/         # vendored libspecbleach for NR4 (Phase 1a of #162)
   build.sh               # convenience wrapper -> stages .dylib into Zeus.Dsp
@@ -118,10 +117,11 @@ copy native\build\Release\wdsp.dll Zeus.Dsp\runtimes\win-x64\native\
 
 ## Automated Builds via GitHub Actions
 
-Native libraries for Windows and Linux are built by the manual
+Native libraries for Windows, macOS and Linux are built by the manual
 `.github/workflows/build-native-libs.yml` workflow. This workflow:
 
 - Builds for Windows (x64, arm64) using MSVC and vcpkg
+- Builds for macOS (x64, arm64) using Clang
 - Builds for Linux (x64, arm64) using GCC/aarch64 cross-compilation
 - Verifies NR4/SBNR exports on every WDSP artifact
 - Bundles the FFTW side-by-side libraries for dynamically linked RIDs
@@ -133,10 +133,8 @@ To trigger a manual build, go to Actions → "Build Native Libraries" → "Run w
 ## MVP API surface
 
 `-fvisibility=hidden` is set at the compiler level, so only the functions
-marked `PORT` (→ `WDSP_EXPORT`) in the upstream WDSP headers are exported.
-That's ~500 symbols on the current build — a proper superset of the ~20 the
-C# wrapper in `Zeus.Dsp/` uses. The wrapper only P/Invokes names that
-actually exist.
+marked `PORT` in WDSP are exported.
+The packaged runtime tests verify the managed entry points.
 
 Verify the MVP surface after a build:
 
@@ -173,8 +171,8 @@ Release packaging status:
 
 ## Source provenance and local patches
 
-See [wdsp/ZEUS-PATCHES.md](wdsp/ZEUS-PATCHES.md) for the pinned 2.11 source
-mirrors, upstream manual, and the exact integration changes to retain when
+See [wdsp/ZEUS-PATCHES.md](wdsp/ZEUS-PATCHES.md) for the pinned 2.2.0 source,
+upstream manual, and the integration changes to retain when
 upgrading. Zeus carries NR3/NR4, CESSB controls, filter/cache improvements,
 PureSignal compatibility and platform fixes; replacing every C/header file
 with an upstream directory would remove features.

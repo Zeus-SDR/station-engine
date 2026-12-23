@@ -934,7 +934,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
             if (nobExtOpened)
                 TryCleanupNativeResource(id, nameof(NativeMethods.DestroyNobEXT), NativeMethods.DestroyNobEXT);
             if (nativeChannelOpened)
-                TryCleanupNativeResource(id, nameof(NativeMethods.CloseChannel), NativeMethods.CloseChannel);
+                TryCleanupNativeResource(id, nameof(NativeMethods.CloseChannel), CloseNativeChannel);
         });
         ReleaseNativeSlot(id);
     }
@@ -986,7 +986,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
             // and are not safe for concurrent plan creation. Different engine
             // instances can open channels on separate host-start tasks, so keep
             // native plan-building calls behind one process-wide gate.
-            RunNativeLifecycleCriticalSection(() => NativeMethods.OpenChannel(
+            RunNativeLifecycleCriticalSection(() => OpenNativeChannel(
                     channel: id,
                     in_size: InSize,
                     dsp_size: DspSize,
@@ -1108,7 +1108,9 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
                 // RXA stays natively open so its AM/SAM fade-leveler and AGC
                 // state survive MOX. RunWorker quarantines its demodulator while
                 // still feeding raw IQ to the independent display analyzer.
-                NativeMethods.SetChannelState(id, 1, 0);
+                int priorState = NativeMethods.SetChannelState(id, 1, 0);
+                if (priorState < 0)
+                    throw new InvalidOperationException($"SetChannelState failed rc={priorState} channel={id}");
             }
 
             // Re-apply any manual notches to the freshly-opened channel. A sample-
@@ -1246,7 +1248,14 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
                                 }
                             }
 
-                            ConfigureAnalyzer(txa, _txaDspRateHz, _txaDspSize, clipPerSide, usedWidth, _txFftSize, _txWinType, AnalyzerKaiserPi);
+                            int status = ConfigureAnalyzer(txa, _txaDspRateHz, _txaDspSize, clipPerSide, usedWidth, _txFftSize, _txWinType, AnalyzerKaiserPi);
+                            if (status != 0)
+                            {
+                                if (!_txDispAlive)
+                                    RunNativeLifecycleCriticalSection(() => NativeMethods.DestroyAnalyzer(txa));
+                                _log.LogWarning("wdsp.txDisplay.reconfigure SetAnalyzer failed rc={Rc} disp={Disp}", status, txa);
+                                return;
+                            }
                             ConfigureDisplayAveragingTau(txa, _txAvgTauSec);
                             _txDispPixelWidth = pixelWidth;
                             _txDispUsedPixelWidth = usedWidth;
@@ -1688,8 +1697,9 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
         {
             if (state.ZoomLevel != level)
             {
-                state.ZoomLevel = level;
+                if (state.Stopped) return false;
                 ConfigureAnalyzer(channelId, state.SampleRateHz, InSize, state.PixelWidth, level, state.AnalyzerFftSize, AnalyzerWindow, AnalyzerKaiserPi);
+                state.ZoomLevel = level;
                 changed = true;
             }
         }
@@ -1715,9 +1725,9 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
         // bin mapping while Spectrum0/GetPixels may be mid-frame.
         lock (state.AnalyzerLock)
         {
-            if (state.AnalyzerFftSize == normalized) return;
-            state.AnalyzerFftSize = normalized;
+            if (state.Stopped || state.AnalyzerFftSize == normalized) return;
             ConfigureAnalyzer(channelId, state.SampleRateHz, InSize, state.PixelWidth, state.ZoomLevel, normalized, AnalyzerWindow, AnalyzerKaiserPi);
+            state.AnalyzerFftSize = normalized;
         }
         _log.LogInformation("wdsp.setRxDisplayFftSize channel={Id} fftSize={FftSize}", channelId, normalized);
     }
@@ -2858,7 +2868,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
                 // confirmed on Hermes) and P2 matches pihpsdr transmitter.c's
                 // 48/96/192 profile with ratio=4 so the G2 DUC sees samples at
                 // its expected 192 kHz clock.
-                RunNativeLifecycleCriticalSection(() => NativeMethods.OpenChannel(
+                RunNativeLifecycleCriticalSection(() => OpenNativeChannel(
                         channel: id,
                         in_size: _txaInSize,
                         dsp_size: _txaDspSize,
@@ -4340,7 +4350,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
             if (_txaChannelId is not int txa) return;
             int nc = ResolveBandpassNc(window, _txaDspSize);
             WdspWisdomInitializer.WaitUntilReady();
-            RunNativeLifecycleCriticalSection(() => NativeMethods.SetTXABandpassNC(txa, nc));
+            RunNativeLifecycleCriticalSection(() => SetNativeNc(txa, nc, NativeMethods.SetTXABandpassNC, Legacy.SetTXABandpassNC));
             _log.LogInformation("wdsp.setTxBandpassShape txa={Txa} shape={Win} nc={Nc} size={Size}",
                 txa, window, nc, _txaDspSize);
         }
@@ -4365,16 +4375,19 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
         WdspWisdomInitializer.WaitUntilReady();
         RunNativeLifecycleCriticalSection(() =>
         {
+            if (state.Stopped) return;
             int oldState = NativeMethods.SetChannelState(state.Id, 0, 1);
+            if (oldState < 0)
+                throw new InvalidOperationException($"SetChannelState failed rc={oldState} channel={state.Id}");
             try
             {
-                if (mp != 0) NativeMethods.SetRXABandpassNC(state.Id, cleanupNc);
+                if (mp != 0) SetNativeNc(state.Id, cleanupNc, NativeMethods.SetRXABandpassNC, Legacy.SetRXABandpassNC);
                 NativeMethods.RXANBPSetMP(state.Id, mp);
                 NativeMethods.RXABPSNBASetMP(state.Id, mp);
                 NativeMethods.SetRXABandpassMP(state.Id, mp);
-                NativeMethods.RXANBPSetNC(state.Id, masterNc);
-                NativeMethods.RXABPSNBASetNC(state.Id, masterNc);
-                NativeMethods.SetRXABandpassNC(state.Id, mp != 0 ? cleanupNc : masterNc);
+                SetNativeNc(state.Id, masterNc, NativeMethods.RXANBPSetNC, Legacy.RXANBPSetNC);
+                SetNativeNc(state.Id, masterNc, NativeMethods.RXABPSNBASetNC, Legacy.RXABPSNBASetNC);
+                SetNativeNc(state.Id, mp != 0 ? cleanupNc : masterNc, NativeMethods.SetRXABandpassNC, Legacy.SetRXABandpassNC);
             }
             finally
             {
@@ -4393,6 +4406,8 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
             RunNativeLifecycleCriticalSection(() =>
             {
                 int oldState = NativeMethods.SetChannelState(channelId, 0, 1);
+                if (oldState < 0)
+                    throw new InvalidOperationException($"SetChannelState failed rc={oldState} channel={channelId}");
                 try { NativeMethods.SetTXABandpassMP(channelId, phase == FilterPhaseMode.Minimum ? 1 : 0); }
                 finally { NativeMethods.SetChannelState(channelId, oldState, 0); }
             });
@@ -5165,11 +5180,12 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
             ? (float)(20.0 * Math.Log10(Math.Max(feedback, 1e-3) / 256.0))
             : 0f;
 
-        // Edge-triggered state-transition log. WDSP 2.00 calcc states:
+        // Edge-triggered state-transition log. WDSP 2.2.0 calcc states:
         // LRESET=0, LWAIT=1, LMOXDELAY=2, LSETUP=3, LCOLLECT=4, MOXCHECK=5,
         // LCALC=6, LDELAY=7, LSTAYON=8, LTURNON=9. info[14]=1 means
-        // corrections live. info[6] is the scheck mask: bit0 new-vs-old
-        // compare failed, bit1 stuck buckets / probable overdrive.
+        // corrections live. In info[6], bit 0 signals a rejected fit, bit 1
+        // indicates a stalled collection and bit 2 reports that corrected
+        // samples are falling short of the highest bucket.
         // The 5-sec periodic log below is too sparse to catch the
         // LCOLLECT↔LRESET bounce that happens every ~50 ms when scheck fails;
         // edge-triggered surfaces every transition without flooding when
@@ -5198,7 +5214,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
 
         // Hot-audio robustness diagnostic. At ~1 Hz while PS is armed, surface
         // the live forward TX envelope peak (~1.0 = at the ALC cap)
-        // next to the feedback level (info4), the 2-bit scheck reject mask
+        // next to the feedback level (info4), the calibration status mask
         // (info6), calcc fit count (info5), state and correcting flag. On a
         // deliberately-hot over this separates the three candidate root
         // causes: env climbing >1.0 = forward limiter escaping; fb railing
@@ -5681,7 +5697,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
                             _txDispZoomLevel = 1;
                             _txDispScratchPixels = null;
                         }
-                        RunNativeLifecycleCriticalSection(() => NativeMethods.CloseChannel(txa));
+                        RunNativeLifecycleCriticalSection(() => CloseNativeChannel(txa));
                     }
                 }
                 finally
@@ -5759,13 +5775,12 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
         int maxW = AnalyzerFftSize + (int)Math.Min(
             AnalyzerKeepTime * sampleRateHz,
             AnalyzerKeepTime * AnalyzerFftSize * AnalyzerFps);
-        int flp = 0;
         RunNativeLifecycleCriticalSection(() =>
         {
-            NativeMethods.SetAnalyzer(
-                disp, 3, 1, 1, ref flp, AnalyzerFftSize, InSize,
-                AnalyzerWindow, AnalyzerKaiserPi, overlap, 0, 0.0, 0.0,
-                SnrAnalyzerPixelWidth, 1, 0, 0.0, 0.0, maxW);
+            int rc = SetNativeAnalyzer(disp, 3, AnalyzerFftSize, InSize, AnalyzerWindow,
+                AnalyzerKaiserPi, overlap, 0.0, SnrAnalyzerPixelWidth, maxW);
+            if (rc != 0)
+                throw new InvalidOperationException($"SetAnalyzer(SNR) failed rc={rc} disp={disp}");
             ConfigureSnrPowerOutput(disp, sampleRateHz);
             NativeMethods.SetDisplayDetectorMode(disp, 0, 0);
             NativeMethods.SetDisplayAverageMode(disp, 0, 0);
@@ -5784,7 +5799,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
     // Non-integer rate pairs still cannot be mapped without lying about the
     // axis, so callers skip the analyzer and fall back to another display
     // source.
-    private static bool TryConfigureTxAnalyzer(int disp, int txSampleRateHz, int txBlockSize, int rxSampleRateHz, int pixelWidth, int rxZoomLevel,
+    private bool TryConfigureTxAnalyzer(int disp, int txSampleRateHz, int txBlockSize, int rxSampleRateHz, int pixelWidth, int rxZoomLevel,
         int fftSize, int winType, double piAlpha, out int configuredPixelWidth)
     {
         configuredPixelWidth = 0;
@@ -5799,7 +5814,12 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
         // (_txaOutSize: 1024 on P1, 2048 on P2). Hardcoding InSize left WDSP
         // reading only the first 1024 of each 2048-sample P2 block, aliasing at
         // (192000/1024) ≈ 188 Hz and producing a spur comb on the TUN carrier.
-        ConfigureAnalyzer(disp, txSampleRateHz, txBlockSize, clipPerSide, nPix, fftSize, winType, piAlpha);
+        int rc = ConfigureAnalyzer(disp, txSampleRateHz, txBlockSize, clipPerSide, nPix, fftSize, winType, piAlpha);
+        if (rc != 0)
+        {
+            _log.LogWarning("wdsp.txDisplay SetAnalyzer failed rc={Rc} disp={Disp}", rc, disp);
+            return false;
+        }
         configuredPixelWidth = nPix;
         return true;
     }
@@ -5878,10 +5898,12 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
             fscLin = clippedPerSide;
             fscHin = clippedPerSide;
         }
-        ConfigureAnalyzer(disp, sampleRateHz, bfSize, fscLin, pixelWidth, fftSize, winType, piAlpha);
+        int rc = ConfigureAnalyzer(disp, sampleRateHz, bfSize, fscLin, pixelWidth, fftSize, winType, piAlpha);
+        if (rc != 0)
+            throw new InvalidOperationException($"SetAnalyzer failed rc={rc} disp={disp} pixels={pixelWidth} fftSize={fftSize}");
     }
 
-    private static void ConfigureAnalyzer(int disp, int sampleRateHz, int bfSize, double clipPerSide, int nPix,
+    private static int ConfigureAnalyzer(int disp, int sampleRateHz, int bfSize, double clipPerSide, int nPix,
         int fftSize, int winType, double piAlpha)
     {
         WdspWisdomInitializer.WaitUntilReady();
@@ -5889,35 +5911,17 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
         int maxW = fftSize + (int)Math.Min(
             AnalyzerKeepTime * sampleRateHz,
             AnalyzerKeepTime * fftSize * AnalyzerFps);
-        int flp = 0;
-
+        int rc = 0;
         RunNativeLifecycleCriticalSection(() =>
         {
-            NativeMethods.SetAnalyzer(
-                disp: disp,
-                n_pixout: 2,
-                n_fft: 1,
-                typ: 1,
-                flp: ref flp,
-                sz: fftSize,
-                bf_sz: bfSize,
-                win_type: winType,
-                pi_alpha: piAlpha,
-                ovrlp: overlap,
-                clp: 0,
-                fscLin: clipPerSide,
-                fscHin: clipPerSide,
-                n_pix: nPix,
-                n_stch: 1,
-                calset: 0,
-                fmin: 0.0,
-                fmax: 0.0,
-                max_w: maxW);
+            rc = SetNativeAnalyzer(disp, 2, fftSize, bfSize, winType, piAlpha, overlap, clipPerSide, nPix, maxW);
+            if (rc != 0) return;
             // SetAnalyzer resets ring/IQ state but preserves pixel averaging;
             // purge the old frequency mapping as Thetis does after reconfigure
             // (clsSpectrumProcessor.cs:1007).
             NativeMethods.ResetPixelBuffers(disp);
         });
+        return rc;
     }
 
     private void StopChannel(ChannelState state)
@@ -5951,7 +5955,7 @@ public sealed partial class WdspDspEngine : IDspEngine, ITxAudioPluginHost
                     // slot in panb[]/pnob[] and outlive CloseChannel unless destroyed here.
                     NativeMethods.DestroyAnbEXT(state.Id);
                     NativeMethods.DestroyNobEXT(state.Id);
-                    NativeMethods.CloseChannel(state.Id);
+                    CloseNativeChannel(state.Id);
                 });
             }
         }

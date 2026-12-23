@@ -90,7 +90,10 @@ public sealed record QrzStation(
     int? Born = null,
     // null / "qrz" = QRZ's own pin; "fcc" = reconciled against FCC ULS.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    string? LocationSource = null);
+    string? LocationSource = null,
+    // Five-digit US ZIP for the authenticated operator's home station only.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    string? Zip = null);
 
 public sealed record QrzStatus(
     bool Connected,

@@ -254,7 +254,7 @@ public sealed class PaCalibrationService
             var invariant = new RunInvariant(
                 _radio.ConnectedBoardKind,
                 _radio.EffectiveOrionMkIIVariant,
-                state.DriveMaxPct);
+                state.GlobalDriveMaxPct);
             _runCancellation = new CancellationTokenSource();
             _passedBands.Clear();
             _failedBands.Clear();
@@ -402,8 +402,11 @@ public sealed class PaCalibrationService
         // than the controller is converging on and the recorded gain is wrong.
         int requiredDrivePct = TunePercentFor(
             TargetsWatts[^1], settings.Global.PaMaxPowerWatts);
-        if (state.DriveMaxPct < requiredDrivePct)
+        if (state.GlobalDriveMaxPct < requiredDrivePct)
             return $"Raise the drive MAX limit to at least {requiredDrivePct}% so calibration can reach {TargetsWatts[^1]} W.";
+        foreach (string band in BandUtils.HfBands)
+            if (_radio.BandDriveMaximum(band) < requiredDrivePct)
+                return $"The {band} drive MAX is below the {requiredDrivePct}% needed to calibrate at {TargetsWatts[^1]} W.";
 
         if (settings.Bands.Any(b => b.DisablePa))
             return "Enable the PA on every band before starting calibration.";
@@ -1327,7 +1330,7 @@ public sealed class PaCalibrationService
             return "PA calibration stopped because the connected radio identity changed.";
         if (current.PsEnabled)
             return "PA calibration stopped because PureSignal was armed.";
-        if (current.DriveMaxPct != invariant.DriveMaxPct)
+        if (current.GlobalDriveMaxPct != invariant.GlobalDriveMaxPct)
             return "PA calibration stopped because the drive maximum changed.";
         if (current.TxReceiverIndex != 0 ||
             RadioFrequencyResolver.IsSplitEnabledForTx(current) ||
@@ -1429,7 +1432,7 @@ public sealed class PaCalibrationService
     private sealed record RunInvariant(
         HpsdrBoardKind Board,
         OrionMkIIVariant Variant,
-        int DriveMaxPct);
+        int GlobalDriveMaxPct);
     private readonly record struct ForwardPowerSample(
         float Watts, TimeSpan SampledAt);
     private sealed record PendingResults(

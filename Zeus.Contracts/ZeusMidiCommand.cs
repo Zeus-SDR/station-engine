@@ -303,4 +303,6 @@ public enum ZeusMidiCommand
     StationMemoryNext,
     StationMemoryGroupPrev,
     StationMemoryGroupNext,
+    NnrOnOff,
+    Rx2NnrOnOff,
 }

@@ -57,7 +57,7 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void OpenChannel(
+    internal static partial int OpenChannel(
         int channel,
         int in_size,
         int dsp_size,
@@ -74,15 +74,15 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void CloseChannel(int channel);
+    internal static partial int CloseChannel(int channel);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void SetInputSamplerate(int channel, int samplerate);
+    internal static partial int SetInputSamplerate(int channel, int samplerate);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void SetOutputSamplerate(int channel, int samplerate);
+    internal static partial int SetOutputSamplerate(int channel, int samplerate);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -137,7 +137,7 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void RXANBPSetNC(int channel, int nc);
+    internal static partial int RXANBPSetNC(int channel, int nc);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -145,7 +145,7 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void RXABPSNBASetNC(int channel, int nc);
+    internal static partial int RXABPSNBASetNC(int channel, int nc);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -153,7 +153,7 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void SetRXABandpassNC(int channel, int nc);
+    internal static partial int SetRXABandpassNC(int channel, int nc);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -355,7 +355,7 @@ internal static partial class NativeMethods
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void SetAnalyzer(
+    internal static partial int SetAnalyzer(
         int disp,
         int n_pixout,
         int n_fft,
@@ -660,6 +660,39 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial void RXANBPSetTuneFrequency(int channel, double tunefreq);
 
+    // WDSP 2.2.0 adaptive diversity nuller (anull.h).
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void create_anullEXT(int id, int run, int nr, int reference, int rate);
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void destroy_anullEXT(int id);
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void SetEXTANULLPassband(int id, double low, double high);
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void SetEXTANULLMode(int id, int mode);
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void SetEXTANULLNNRModel(int id, int slot);
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static partial void SetEXTANULLShift(int id, double shiftHz);
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial void xanullEXT(int id, int nsamples, double** inputs);
+
+    [LibraryImport(LibraryName)]
+    [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+    internal static unsafe partial void GetEXTANULLInfo(int id, double* info);
+
     // NB1 (EXTANB) — pre-RXA time-domain noise blanker. Setters dereference
     // panb[id] so create_anbEXT MUST be called before any SetEXTANB*/xanbEXT.
     // Buffsize is complex samples (matches WDSP InSize), not doubles.
@@ -927,7 +960,7 @@ internal static partial class NativeMethods
     // huge coefficient count, whose frequency-sampling design is O(N^2).
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
-    internal static partial void SetTXABandpassNC(int channel, int nc);
+    internal static partial int SetTXABandpassNC(int channel, int nc);
 
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
@@ -1334,19 +1367,11 @@ internal static partial class NativeMethods
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial IntPtr wisdom_get_status();
 
-    // Version of the libwdsp that actually got loaded. native/wdsp/version.c
-    // returns version_number * 100 with exactly two digits to the right of the
-    // decimal point, so v2.00 reports 200 and v1.14 reports 114. Declared at
-    // native/wdsp/wdsp.h:988.
+    // GetWDSPVersion returns the packed version of the loaded library, e.g.
+    // 220 for WDSP 2.2.0. WdspEngineVersion.Format also handles older builds.
     //
-    // Zeus targets WDSP 2.0. Because Zeus Link supplies engine binaries out of
-    // band into a self-extracting layout, a stale libwdsp can end up next to a
-    // current managed build with no other symptom, so this is the only runtime
-    // proof of which DSP engine is in the process. Older libwdsp builds may not
-    // export the symbol at all — callers must go through
-    // WdspDspEngine.ResolveEngineVersion(), which probes the export first
-    // (see Nr4Sbnr / Nr3Rnnr for the same capability-guard pattern) rather than
-    // letting an EntryPointNotFoundException escape.
+    // Zeus Link supplies binaries separately, so the loaded engine may predate
+    // this export. Call WdspDspEngine.ResolveEngineVersion() to probe it first.
     [LibraryImport(LibraryName)]
     [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
     internal static partial int GetWDSPVersion();

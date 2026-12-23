@@ -375,18 +375,36 @@ public static class TxControlEndpoints
             return Results.Ok(new { drivePercent = r.Snapshot().DrivePct });
         });
 
+        static IResult DriveMaximumResult(StateDto state) => Results.Ok(new
+        {
+            driveMaxPercent = state.DriveMaxPct,
+            drivePercent = state.DrivePct,
+            tunePercent = state.TunePct,
+            state.GlobalDriveMaxPct,
+            state.DriveMaxBand,
+            state.BandDriveMaxPct,
+        });
+
         endpoints.MapPost("/api/tx/drive-max", (DriveMaxSetRequest req, RadioService r) =>
         {
             log.LogInformation("api.tx.drive-max percent={Pct}", req.Percent);
             if (req.Percent < 1 || req.Percent > 100)
                 return Results.BadRequest(new { error = "percent must be 1..100" });
-            var state = r.SetDriveMaximum(req.Percent);
-            return Results.Ok(new
+            return DriveMaximumResult(r.SetDriveMaximum(req.Percent));
+        });
+
+        endpoints.MapPost("/api/tx/drive-max/band", (BandDriveMaxSetRequest req, RadioService r) =>
+        {
+            if (!BandUtils.IsPaBand(req.Band) || req.Percent is < 1 or > 100)
+                return Results.BadRequest(new { error = "A valid band and percent from 1 to 100 are required." });
+            try
             {
-                driveMaxPercent = state.DriveMaxPct,
-                drivePercent = state.DrivePct,
-                tunePercent = state.TunePct,
-            });
+                return DriveMaximumResult(r.SetBandDriveMaximum(req.Band, req.Percent));
+            }
+            catch (InvalidOperationException ex)
+            {
+                return Results.Conflict(new { error = ex.Message });
+            }
         });
 
         return endpoints;

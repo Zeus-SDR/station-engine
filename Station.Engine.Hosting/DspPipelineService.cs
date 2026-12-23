@@ -9331,7 +9331,7 @@ public partial class DspPipelineService : BackgroundService,
                     Interlocked.CompareExchange(ref _diversityImpulseFit, null, fit);
                 else if (Volatile.Read(ref _diversityComparison) is null && DiversityFitReady())
                 {
-                    var counts = fit.Guard.Process(rx0, source, dest, weightI, weightQ, reference, output);
+                    var counts = fit.Guard.Process(rx0, source, dest, weightI, weightQ, reference, output, fit.Adaptive);
                     Interlocked.Increment(ref _divImpulseMonitoredFrames);
                     if (counts.Adc0 > 0) Interlocked.Add(ref _divProtectedAdc0Samples, counts.Adc0);
                     if (counts.Adc1 > 0) Interlocked.Add(ref _divProtectedAdc1Samples, counts.Adc1);

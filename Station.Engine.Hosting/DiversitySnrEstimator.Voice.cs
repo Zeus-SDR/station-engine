@@ -141,7 +141,8 @@ internal static partial class DiversitySnrEstimator
         double lowHz, double highHz, DiversityConfig config, CancellationToken token,
         (long Low, long High) speechBand, Action<VoiceRejection>? reportRejection = null, VoiceEvidenceHistory? history = null,
         bool useAdjacentNoise = false, Action<DiversityVoiceWeightScore>? reportWeight = null, bool adaptiveBands = false,
-        DiversityBandPlan? incumbentBands = null)
+        DiversityBandPlan? incumbentBands = null, Complex? autoNullWeight = null, Complex? passbandAutoWeight = null,
+        bool allowShortPauses = false)
     {
         int n = capture.WindowSize;
         double hzPerBin = (double)sampleRateHz / n;
@@ -166,30 +167,24 @@ internal static partial class DiversitySnrEstimator
             activityBins = ((int)start - first)..((int)end - first + 1);
         var trainingWindows = windows.Where((_, i) => i / 2 % 2 == 0).ToArray();
         var validationWindows = windows.Where((_, i) => i / 2 % 2 != 0).ToArray();
-        var train = MeasureSpeech(trainingWindows, hzPerBin, out var trainActive, out var trainQuiet, out var trainingGate,
-            activityBins, projectCross: false, rejectFlatBurst: useAdjacentNoise);
-        var test = MeasureSpeech(validationWindows, hzPerBin, out var testActive, out var testQuiet, out var validationGate,
-            activityBins, projectCross: false, rejectFlatBurst: useAdjacentNoise);
-        if (useAdjacentNoise)
-        {
-            // A common wideband noise burst can have both speech-like timing
-            // and stable steering. Check the same windows outside the filter
-            // before retaining either half as possible speech for a later fit.
-            if ((train.HasValue && TracksWidebandBurst(wideWindows, wideFirst, tiles, train.Value.Signal,
-                    last - first + 1, trainActive, trainQuiet, validation: false))
-                || (test.HasValue && TracksWidebandBurst(wideWindows, wideFirst, tiles, test.Value.Signal,
-                    last - first + 1, testActive, testQuiet, validation: true)))
-                return Reject("BroadbandActivity");
-            if (train.HasValue && !HasQuietFloor(trainingWindows, trainQuiet, activityBins))
-                (train, trainingGate) = (null, "UncertainPauses");
-            if (test.HasValue && !HasQuietFloor(validationWindows, testQuiet, activityBins))
-                (test, validationGate) = (null, "UncertainPauses");
-        }
+        var train = MeasurePartition(trainingWindows, false, out var trainActive, out var trainQuiet, out var trainingGate);
+        var test = MeasurePartition(validationWindows, true, out var testActive, out var testQuiet, out var validationGate);
+        if (trainingGate == "BroadbandActivity" || validationGate == "BroadbandActivity")
+            return Reject("BroadbandActivity");
         history?.JoinComplementaryPartitions(ref train, ref test, trainingGate, validationGate);
+        // A joined episode uses the current capture for validation. Neither
+        // nuller may propose weights learned from those samples.
+        var nulls = useAdjacentNoise && history?.JoinedCaptures != true
+            ? AutoNullCandidates(autoNullWeight, passbandAutoWeight) : [];
         if (train is not { } fit || test is not { } validation)
         {
+            if (adaptiveBands && useAdjacentNoise)
+            {
+                trainingWindows = WithoutStatic(trainingWindows, wideWindows, wideFirst, tiles, first, validation: false);
+                validationWindows = WithoutStatic(validationWindows, wideWindows, wideFirst, tiles, first, validation: true);
+            }
             if (AnalyzeVoiceNoiseReference(trainingWindows, validationWindows, activityBins, hzPerBin, config, token,
-                requireQuieterMix: useAdjacentNoise, reportWeight: reportWeight) is { } subtraction)
+                requireQuieterMix: useAdjacentNoise, reportWeight, nulls, allowShortPauses) is { } subtraction)
             {
                 history?.Clear();
                 if (incumbentBands is not null) return Reject("UnverifiedIncumbent");
@@ -260,8 +255,9 @@ internal static partial class DiversitySnrEstimator
             // A joined fit came from an earlier capture. Only its own in-band
             // pauses can be used as training evidence for that speech episode.
             var guards = history?.JoinedCaptures == true ? [] : QuietAdjacentTiles(
-                wideWindows, wideFirst, tiles, fit.Noise, config.ReferenceRx, last - first + 1, hzPerBin);
-            return WithBands(FitQuietVoiceMix(guards, fit, validation, current, config.ReferenceRx, measurement, reportWeight) ?? measurement);
+                wideWindows, wideFirst, tiles, fit.Noise, trainQuiet.Length, config.ReferenceRx, last - first + 1, hzPerBin);
+            return WithBands(FitQuietVoiceMix(guards, fit, validation, current, config.ReferenceRx, measurement,
+                reportWeight, nulls) ?? measurement);
         }
         var weight = OptimizeWeight(fit.Signal, fit.Noise, current);
         double? fitAfter = Snr(fit.Signal, fit.Noise, weight);
@@ -289,6 +285,36 @@ internal static partial class DiversitySnrEstimator
             Gain = weight.Magnitude,
             PhaseDeg = weight.Phase * 180 / Math.PI,
         });
+
+        (Power Signal, Power Noise)? MeasurePartition(SpectralBin[][] partition, bool heldOut,
+            out int[] active, out int[] quiet, out string gate)
+        {
+            // Select pauses independently on each half, before scoring any mix.
+            // A short gap can leave speech in the bottom quartile. Only a failed
+            // quiet floor permits one retry, with equally many active windows.
+            int? retrySize = null;
+            while (true)
+            {
+                var speech = MeasureSpeech(partition, hzPerBin, out active, out quiet, out gate,
+                    activityBins, projectCross: false, rejectFlatBurst: useAdjacentNoise, retrySize);
+                if (!useAdjacentNoise || speech is null) return speech;
+                // A wideband burst can mimic speech. Check the same windows
+                // outside the filter on both the original and shortened fit.
+                if (TracksWidebandBurst(wideWindows, wideFirst, tiles, speech.Value.Signal,
+                    last - first + 1, active, quiet, heldOut))
+                {
+                    gate = "BroadbandActivity";
+                    return null;
+                }
+                if (HasQuietFloor(partition, quiet, activityBins, requireAll: retrySize.HasValue)) return speech;
+                if (!allowShortPauses || quiet.Length <= MinimumPauseWindows)
+                {
+                    gate = "UncertainPauses";
+                    return null;
+                }
+                retrySize = MinimumPauseWindows;
+            }
+        }
 
         Estimate? WithBands(Estimate scalar)
         {
@@ -356,7 +382,7 @@ internal static partial class DiversitySnrEstimator
 
     private static (Power Signal, Power Noise)? MeasureSpeech(SpectralBin[][] windows, double hzPerBin,
         out int[] active, out int[] quiet, out string gate, Range? activityBins = null, bool projectCross = true,
-        bool rejectFlatBurst = false)
+        bool rejectFlatBurst = false, int? retrySize = null)
     {
         active = [];
         quiet = [];
@@ -379,7 +405,7 @@ internal static partial class DiversitySnrEstimator
         // common scale so the louder RF input does not choose the windows.
         var sorted = Enumerable.Range(0, windows.Length)
             .OrderBy(i => totals[i].A / typicalA + totals[i].B / typicalB).ToArray();
-        int groupSize = windows.Length / 4;
+        int groupSize = retrySize ?? windows.Length / 4;
         quiet = sorted[..groupSize];
         active = sorted[^groupSize..];
         double QuietScore(int i) => totals[i].A / typicalA + totals[i].B / typicalB;

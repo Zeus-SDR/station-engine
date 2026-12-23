@@ -25,8 +25,10 @@ public sealed partial class WdspDspEngine : IBandwidthSpectrumSource
                 RunNativeLifecycleCriticalSection(() => NativeMethods.XCreateAnalyzer(disp, out rc, AnalyzerFftSize, 1, 1, null));
                 if (rc != 0) return;
                 _bandwidthTxAnalyzer = disp;
-                ConfigureAnalyzer(disp, _txaDspRateHz, _txaDspSize, 0.0,
+                rc = ConfigureAnalyzer(disp, _txaDspRateHz, _txaDspSize, 0.0,
                     AnalyzerFftSize, AnalyzerFftSize, AnalyzerWindow, AnalyzerKaiserPi);
+                if (rc != 0)
+                    throw new InvalidOperationException($"SetAnalyzer(bandwidth) failed rc={rc} disp={disp}");
                 NativeMethods.SetDisplayDetectorMode(disp, 0, 0);
                 NativeMethods.SetDisplayAverageMode(disp, 0, 0);
                 _bandwidthTxGeneration = Interlocked.Increment(ref s_snrAnalyzerGeneration);

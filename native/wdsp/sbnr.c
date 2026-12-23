@@ -131,12 +131,10 @@ void destroy_sbnr (SBNR a) {
 
 PORT
 void SetRXASBNRRun (int channel, int run) {
+  if (!unit_open (channel, 0)) return;
   SBNR a = rxa[channel].sbnr.p;
 
   if (a->run != run) {
-    RXAbp1CheckEx (channel, rxa[channel].amd.p->run, rxa[channel].snba.p->run,
-                 rxa[channel].emnr.p->run, getRun_nnrbypass (rxa[channel].nnrbypass.p), rxa[channel].anf.p->run, rxa[channel].anr.p->run,
-                 rxa[channel].rnnr.p->run, run);
     EnterCriticalSection (&ch[channel].csDSP);
     a->run = run;
     RXAbp1Set (channel);
@@ -148,6 +146,7 @@ void SetRXASBNRRun (int channel, int run) {
   * to 20 dB */
 PORT
 void SetRXASBNRreductionAmount (int channel, float amount) {
+  if (!unit_open (channel, 0)) return;
   if (amount < 0 || amount > 20) { return; }
 
   EnterCriticalSection (&ch[channel].csDSP);
@@ -161,6 +160,7 @@ void SetRXASBNRreductionAmount (int channel, float amount) {
  * from 0 to 100 percent */
 PORT
 void SetRXASBNRsmoothingFactor (int channel, float factor) {
+  if (!unit_open (channel, 0)) return;
   if (factor < 0 || factor > 100) { return; }
 
   EnterCriticalSection (&ch[channel].csDSP);
@@ -174,6 +174,7 @@ void SetRXASBNRsmoothingFactor (int channel, float factor) {
  * 100 percent */
 PORT
 void SetRXASBNRwhiteningFactor (int channel, float factor) {
+  if (!unit_open (channel, 0)) return;
   if (factor < 0 || factor > 100) { return; }
 
   EnterCriticalSection (&ch[channel].csDSP);
@@ -188,6 +189,7 @@ void SetRXASBNRwhiteningFactor (int channel, float factor) {
  * value in between 0 dB and 12 dB */
 PORT
 void SetRXASBNRnoiseRescale (int channel, float factor) {
+  if (!unit_open (channel, 0)) return;
   if (factor < 0 || factor > 12) { return; }
 
   EnterCriticalSection (&ch[channel].csDSP);
@@ -200,6 +202,7 @@ void SetRXASBNRnoiseRescale (int channel, float factor) {
  * and 10 dB */
 PORT
 void SetRXASBNRpostFilterThreshold (int channel, float threshold) {
+  if (!unit_open (channel, 0)) return;
   if (threshold < -10 || threshold > 10) { return; }
 
   EnterCriticalSection (&ch[channel].csDSP);
@@ -214,6 +217,7 @@ void SetRXASBNRpostFilterThreshold (int channel, float threshold) {
  */
 PORT
 void SetRXASBNRnoiseScalingType(int channel, int noise_scaling_type) {
+  if (!unit_open (channel, 0)) return;
   if (noise_scaling_type < 0 || noise_scaling_type > 2) { return; }
 
   EnterCriticalSection(&ch[channel].csDSP);
@@ -223,6 +227,7 @@ void SetRXASBNRnoiseScalingType(int channel, int noise_scaling_type) {
 
 PORT
 void SetRXASBNRPosition(int channel, int position) {
+  if (!unit_open (channel, 0)) return;
   EnterCriticalSection(&ch[channel].csDSP);
   rxa[channel].sbnr.p->position = position;
   RXAbp1Set (channel);

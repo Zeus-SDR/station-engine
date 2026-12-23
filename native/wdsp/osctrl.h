@@ -71,4 +71,6 @@ extern int setBandwidth_osctrl (OSCTRL a, double bandwidth);
 
 extern void setSize_osctrl (OSCTRL a, int size);
 
+extern int getRun_osctrl (OSCTRL a);
+
 #endif

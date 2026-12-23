@@ -2,7 +2,7 @@
 
 This file is part of a program that implements a Software-Defined Radio.
 
-Copyright (C) 2016, 2025 Warren Pratt, NR0V
+Copyright (C) 2016, 2025, 2026 Warren Pratt, NR0V
 
 This program is free software; you can redistribute it and/or
 modify it under the terms of the GNU General Public License
@@ -18,21 +18,90 @@ You should have received a copy of the GNU General Public License
 along with this program; if not, write to the Free Software
 Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-The author can be reached by email at  
+The author can be reached by email at
 
-warren@wpratt.com
+warren@pratt.one
 
 */
 
 #include "comm.h"
 
-/********************************************************************************************************
-*																										*
-*											Time-Domain FIR												*
-*																										*
-********************************************************************************************************/
+typedef struct _firmin
+{
+	int run;				// run control
+	int position;			// position at which to execute
+	int size;				// input/output buffer size, power of two
+	double* in;				// input buffer
+	double* out;			// output buffer, can be same as input
+	int nc;					// number of filter coefficients, power of two
+	double f_low;			// low cutoff frequency
+	double f_high;			// high cutoff frequency
+	double* ring;			// internal complex ring buffer
+	double* h;				// complex filter coefficients
+	int rsize;				// ring size, number of complex samples, power of two
+	int mask;				// mask to update indexes
+	int idx;				// ring input/output index
+	double samplerate;		// sample rate
+	int wintype;			// filter window type
+	double gain;			// filter gain
+}firmin, *FIRMIN;
 
-void calc_firmin (FIRMIN a)
+typedef struct _firopt
+{
+	int run;				// run control
+	int position;			// position at which to execute
+	int size;				// input/output buffer size, power of two
+	double* in;				// input buffer
+	double* out;			// output buffer, can be same as input
+	int nc;					// number of filter coefficients, power of two, >= size
+	double f_low;			// low cutoff frequency
+	double f_high;			// high cutoff frequency
+	double samplerate;		// sample rate
+	int wintype;			// filter window type
+	double gain;			// filter gain
+	int nfor;				// number of buffers in delay line
+	double* fftin;			// fft input buffer
+	double** fmask;			// frequency domain masks
+	double** fftout;		// fftout delay line
+	double* accum;			// frequency domain accumulator
+	int buffidx;			// fft out buffer index
+	int idxmask;			// mask for index computations
+	double* maskgen;		// input for mask generation FFT
+	fftw_plan* pcfor;		// array of forward FFT plans
+	fftw_plan crev;			// reverse fft plan
+	fftw_plan* maskplan;	// plans for frequency domain masks
+} firopt, *FIROPT;
+
+typedef struct _fircore
+{
+	int size;				// input/output buffer size, power of two
+	double* in;				// input buffer
+	double* out;			// output buffer, can be same as input
+	int nc;					// number of filter coefficients, power of two, >= size
+	double* impulse;		// impulse response of filter
+	double* imp;
+	int nfor;				// number of buffers in delay line
+	double* fftin;			// fft input buffer
+	double* fftstage;		// shared forward-FFT output, copied into the delay line
+	double*** fmask;		// frequency domain masks
+	double** fftout;		// fftout delay line
+	double* accum;			// frequency domain accumulator
+	int buffidx;			// fft out buffer index
+	int idxmask;			// mask for index computations
+	double* maskgen;		// input for mask generation FFT
+	double** maskstage;		// shared mask-FFT outputs, one per coefficient set
+	fftw_plan pcfor;			// forward FFT plan
+	fftw_plan crev;			// reverse fft plan
+	fftw_plan* maskplan;	// mask FFT plans, one per coefficient set
+	CRITICAL_SECTION update;
+	int cset;
+	int mp;
+	int masks_ready;
+	int pfactor;
+	CRITICAL_SECTION calc;
+} fircore, *FIRCORE;
+
+static void calc_firmin (FIRMIN a)
 {
 	a->h = fir_bandpass (a->nc, a->f_low, a->f_high, a->samplerate, a->wintype, 1, a->gain);
 	a->rsize = a->nc;
@@ -41,7 +110,7 @@ void calc_firmin (FIRMIN a)
 	a->idx = 0;
 }
 
-FIRMIN create_firmin (int run, int position, int size, double* in, double* out, 
+FIRMIN create_firmin (int run, int position, int size, double* in, double* out,
 	int nc, double f_low, double f_high, int samplerate, int wintype, double gain)
 {
 	FIRMIN a = (FIRMIN) malloc0 (sizeof (firmin));
@@ -88,7 +157,7 @@ void xfirmin (FIRMIN a, int pos)
 			for (j = 0; j < a->nc; j++)
 			{
 				a->out[2 * i + 0] += a->h[2 * j + 0] * a->ring[2 * k + 0] - a->h[2 * j + 1] * a->ring[2 * k + 1];
-				a->out[2 * i + 1] += a->h[2 * j + 0] * a->ring[2 * k + 1] + a->h[2 * j + 1] * a->ring[2 * k + 0]; 
+				a->out[2 * i + 1] += a->h[2 * j + 0] * a->ring[2 * k + 1] + a->h[2 * j + 1] * a->ring[2 * k + 0];
 				k = (k + a->mask) & a->mask;
 			}
 			a->idx = (a->idx + 1) & a->mask;
@@ -122,15 +191,8 @@ void setFreqs_firmin (FIRMIN a, double f_low, double f_high)
 	calc_firmin (a);
 }
 
-/********************************************************************************************************
-*																										*
-*								Standalone Partitioned Overlap-Save Bandpass							*
-*																										*
-********************************************************************************************************/
-
-void plan_firopt (FIROPT a)
+static void plan_firopt (FIROPT a)
 {
-	// must call for change in 'nc', 'size', 'out'
 	int i;
 	a->nfor = a->nc / a->size;
 	a->buffidx = 0;
@@ -145,31 +207,27 @@ void plan_firopt (FIROPT a)
 	{
 		a->fftout[i] = (double *) malloc0 (2 * a->size * sizeof (complex));
 		a->fmask[i] = (double *) malloc0 (2 * a->size * sizeof (complex));
-		a->pcfor[i] = fftw_plan_dft_1d(2 * a->size, (fftw_complex *)a->fftin, (fftw_complex *)a->fftout[i], FFTW_FORWARD, FFTW_PATIENT);
-		a->maskplan[i] = fftw_plan_dft_1d(2 * a->size, (fftw_complex *)a->maskgen, (fftw_complex *)a->fmask[i], FFTW_FORWARD, FFTW_PATIENT);
+		a->pcfor[i] = wdsp_plan_dft_1d (2 * a->size, (fftw_complex *)a->fftin, (fftw_complex *)a->fftout[i], FFTW_FORWARD, FFTW_PATIENT);
+		a->maskplan[i] = wdsp_plan_dft_1d (2 * a->size, (fftw_complex *)a->maskgen, (fftw_complex *)a->fmask[i], FFTW_FORWARD, FFTW_PATIENT);
 	}
 	a->accum = (double *) malloc0 (2 * a->size * sizeof (complex));
-	a->crev = fftw_plan_dft_1d(2 * a->size, (fftw_complex *)a->accum, (fftw_complex *)a->out, FFTW_BACKWARD, FFTW_PATIENT);
+	a->crev = wdsp_plan_dft_1d (2 * a->size, (fftw_complex *)a->accum, (fftw_complex *)a->out, FFTW_BACKWARD, FFTW_PATIENT);
 }
 
-void calc_firopt (FIROPT a)
+static void calc_firopt (FIROPT a)
 {
-	// call for change in frequency, rate, wintype, gain
-	// must also call after a call to plan_firopt()
 	int i;
 	double* impulse = fir_bandpass (a->nc, a->f_low, a->f_high, a->samplerate, a->wintype, 1, a->gain);
 	a->buffidx = 0;
 	for (i = 0; i < a->nfor; i++)
 	{
-		// I right-justified the impulse response => take output from left side of output buff, discard right side
-		// Be careful about flipping an asymmetrical impulse response.
 		memcpy (&(a->maskgen[2 * a->size]), &(impulse[2 * a->size * i]), a->size * sizeof(complex));
 		fftw_execute (a->maskplan[i]);
 	}
 	_aligned_free (impulse);
 }
 
-FIROPT create_firopt (int run, int position, int size, double* in, double* out, 
+FIROPT create_firopt (int run, int position, int size, double* in, double* out,
 	int nc, double f_low, double f_high, int samplerate, int wintype, double gain)
 {
 	FIROPT a = (FIROPT) malloc0 (sizeof (firopt));
@@ -189,17 +247,17 @@ FIROPT create_firopt (int run, int position, int size, double* in, double* out,
 	return a;
 }
 
-void deplan_firopt (FIROPT a)
+static void deplan_firopt (FIROPT a)
 {
 	int i;
-	fftw_destroy_plan (a->crev);
+	wdsp_destroy_plan (a->crev);
 	_aligned_free (a->accum);
 	for (i = 0; i < a->nfor; i++)
 	{
 		_aligned_free (a->fftout[i]);
 		_aligned_free (a->fmask[i]);
-		fftw_destroy_plan (a->pcfor[i]);
-		fftw_destroy_plan (a->maskplan[i]);
+		wdsp_destroy_plan (a->pcfor[i]);
+		wdsp_destroy_plan (a->maskplan[i]);
 	}
 	_aligned_free (a->maskplan);
 	_aligned_free (a->pcfor);
@@ -217,7 +275,7 @@ void destroy_firopt (FIROPT a)
 
 void flush_firopt (FIROPT a)
 {
-	int i; 
+	int i;
 	memset (a->fftin, 0, 2 * a->size * sizeof (complex));
 	for (i = 0; i < a->nfor; i++)
 		memset (a->fftout[i], 0, 2 * a->size * sizeof (complex));
@@ -280,12 +338,6 @@ void setFreqs_firopt (FIROPT a, double f_low, double f_high)
 	calc_firopt (a);
 }
 
-/********************************************************************************************************
-*																										*
-*									Partitioned Overlap-Save Filter Kernel								*
-*																										*
-********************************************************************************************************/
-
 
 static void alloc_fircore_partitions (FIRCORE a)
 {
@@ -320,7 +372,7 @@ static void dealloc_fircore_partitions (FIRCORE a)
 	_aligned_free (a->fftout);
 }
 
-void plan_fircore (FIRCORE a)
+static void plan_fircore (FIRCORE a)
 {
 	// must call for change in 'size', 'out', or 'pfactor'. A pure nc change
 	// only resizes the partition storage and deliberately retains these plans.
@@ -335,18 +387,42 @@ void plan_fircore (FIRCORE a)
 	// Every partition has identical FFT geometry.  Plan once into aligned
 	// staging buffers and copy the result to the selected ring/mask slot.  This
 	// replaces 3*nfor duplicate FFTW_PATIENT plans with three total plans.
-	a->pcfor = fftw_plan_dft_1d(2 * a->size, (fftw_complex *)a->fftin, (fftw_complex *)a->fftstage, FFTW_FORWARD, FFTW_PATIENT);
-	a->maskplan[0] = fftw_plan_dft_1d(2 * a->size, (fftw_complex *)a->maskgen, (fftw_complex *)a->maskstage[0], FFTW_FORWARD, FFTW_PATIENT);
-	a->maskplan[1] = fftw_plan_dft_1d(2 * a->size, (fftw_complex *)a->maskgen, (fftw_complex *)a->maskstage[1], FFTW_FORWARD, FFTW_PATIENT);
+	a->pcfor = wdsp_plan_dft_1d (2 * a->size, (fftw_complex *)a->fftin, (fftw_complex *)a->fftstage, FFTW_FORWARD, FFTW_PATIENT);
+	a->maskplan[0] = wdsp_plan_dft_1d (2 * a->size, (fftw_complex *)a->maskgen, (fftw_complex *)a->maskstage[0], FFTW_FORWARD, FFTW_PATIENT);
+	a->maskplan[1] = wdsp_plan_dft_1d (2 * a->size, (fftw_complex *)a->maskgen, (fftw_complex *)a->maskstage[1], FFTW_FORWARD, FFTW_PATIENT);
 	a->accum = (double *) malloc0 (2 * a->size * sizeof (complex));
-	a->crev = fftw_plan_dft_1d(2 * a->size, (fftw_complex *)a->accum, (fftw_complex *)a->out, FFTW_BACKWARD, FFTW_PATIENT);
+	a->crev = wdsp_plan_dft_1d (2 * a->size, (fftw_complex *)a->accum, (fftw_complex *)a->out, FFTW_BACKWARD, FFTW_PATIENT);
 	a->masks_ready = 0;
 }
 
-void calc_fircore (FIRCORE a, int flip)
+// The 2.2.0 minimum-phase transform floors the magnitude before taking
+// its logarithm. Include the revision so cached 2.11 impulses cannot match.
+static void cached_minphase (int nc, int pfactor, double* impulse, double* result)
 {
-	// call for change in frequency, rate, wintype, gain
-	// must also call after a call to plan_firopt()
+	const int params[] = { nc, pfactor, 220 };
+	HASH_T h = fnv1a_hash (params, sizeof (params));
+	HASH_T hf = fnv1a_hash (impulse, nc * sizeof (complex));
+	h ^= hf + GOLDEN_RATIO + (h << 6) + (h >> 2);
+
+	lock_mp_generation ();
+	double* cached = get_impulse_cache_entry (MP_CACHE, h, nc);
+	if (cached)
+	{
+		memcpy (result, cached, nc * sizeof (complex));
+		_aligned_free (cached);
+	}
+	else
+	{
+		MINPHASE m = create_minphase (nc, pfactor);
+		mp_imp_exec (m, impulse, result);
+		destroy_minphase (m);
+		add_impulse_to_cache (MP_CACHE, h, nc, result);
+	}
+	unlock_mp_generation ();
+}
+
+static void calc_fircore (FIRCORE a, int flip)
+{
 	int i;
 	if (a->mp)
 	{
@@ -354,7 +430,7 @@ void calc_fircore (FIRCORE a, int flip)
 		// a pfactor*N FFT workspace in every FIRCORE. Cap the cold transform at
 		// one million points while retaining at least 4x oversampling.
 		int mpfactor = min (a->pfactor, max (4, 1048576 / a->nc));
-		mp_imp (a->nc, a->impulse, a->imp, mpfactor, 0);
+		cached_minphase (a->nc, mpfactor, a->impulse, a->imp);
 	}
 	else
 		memcpy (a->imp, a->impulse, a->nc * sizeof (complex));
@@ -377,7 +453,7 @@ void calc_fircore (FIRCORE a, int flip)
 	}
 }
 
-FIRCORE create_fircore (int size, double* in, double* out, int nc, 
+FIRCORE create_fircore (int size, double* in, double* out, int nc,
 	int mp, int pfactor, double* impulse)
 {
 	FIRCORE a = (FIRCORE) malloc0 (sizeof (fircore));
@@ -388,6 +464,7 @@ FIRCORE create_fircore (int size, double* in, double* out, int nc,
 	a->mp = mp;
 	a->pfactor = pfactor;
 	InitializeCriticalSectionAndSpinCount (&a->update, 2500);
+	InitializeCriticalSectionAndSpinCount (&a->calc, 2500);
 	plan_fircore (a);
 	a->impulse = (double *) malloc0 (a->nc * sizeof (complex));
 	a->imp     = (double *) malloc0 (a->nc * sizeof (complex));
@@ -396,13 +473,13 @@ FIRCORE create_fircore (int size, double* in, double* out, int nc,
 	return a;
 }
 
-void deplan_fircore (FIRCORE a)
+static void deplan_fircore (FIRCORE a)
 {
-	fftw_destroy_plan (a->crev);
+	wdsp_destroy_plan (a->crev);
 	_aligned_free (a->accum);
-	fftw_destroy_plan (a->pcfor);
-	fftw_destroy_plan (a->maskplan[0]);
-	fftw_destroy_plan (a->maskplan[1]);
+	wdsp_destroy_plan (a->pcfor);
+	wdsp_destroy_plan (a->maskplan[0]);
+	wdsp_destroy_plan (a->maskplan[1]);
 	dealloc_fircore_partitions (a);
 	_aligned_free (a->maskplan);
 	_aligned_free (a->maskstage[0]);
@@ -418,13 +495,14 @@ void destroy_fircore (FIRCORE a)
 	deplan_fircore (a);
 	_aligned_free (a->imp);
 	_aligned_free (a->impulse);
+	DeleteCriticalSection (&a->calc);
 	DeleteCriticalSection (&a->update);
 	_aligned_free (a);
 }
 
 void flush_fircore (FIRCORE a)
 {
-	int i; 
+	int i;
 	memset (a->fftin, 0, 2 * a->size * sizeof (complex));
 	for (i = 0; i < a->nfor; i++)
 		memset (a->fftout[i], 0, 2 * a->size * sizeof (complex));
@@ -464,32 +542,68 @@ void xfircore (FIRCORE a)
 
 void setBuffers_fircore (FIRCORE a, double* in, double* out)
 {
+	EnterCriticalSection (&a->calc);
 	a->in = in;
 	a->out = out;
 	deplan_fircore (a);
 	plan_fircore (a);
 	calc_fircore (a, 1);
+	LeaveCriticalSection (&a->calc);
 }
 
 void setSize_fircore (FIRCORE a, int size)
 {
+	EnterCriticalSection (&a->calc);
 	a->size = size;
 	deplan_fircore (a);
 	plan_fircore (a);
 	calc_fircore (a, 1);
+	LeaveCriticalSection (&a->calc);
 }
 
 void setImpulse_fircore (FIRCORE a, double* impulse, int update)
 {
+	EnterCriticalSection (&a->calc);
 	memcpy (a->impulse, impulse, a->nc * sizeof (complex));
 	calc_fircore (a, update);
+	LeaveCriticalSection (&a->calc);
+}
+
+void lock_fircore (FIRCORE a)
+{
+	EnterCriticalSection (&a->calc);
+}
+
+void unlock_fircore (FIRCORE a)
+{
+	LeaveCriticalSection (&a->calc);
+}
+
+int fir_nc_for_size (int nc_req, int size)
+{
+	return (nc_req > size) ? nc_req : size;
+}
+
+void setSizeNc_fircore (FIRCORE a, int size, int nc, double* impulse)
+{
+	EnterCriticalSection (&a->calc);
+	deplan_fircore (a);
+	_aligned_free (a->impulse);
+	_aligned_free (a->imp);
+	a->size = size;
+	a->nc = nc;
+	plan_fircore (a);
+	a->imp     = (double *) malloc0 (a->nc * sizeof (complex));
+	a->impulse = (double *) malloc0 (a->nc * sizeof (complex));
+	memcpy (a->impulse, impulse, a->nc * sizeof (complex));
+	calc_fircore (a, 1);
+	LeaveCriticalSection (&a->calc);
 }
 
 void setNc_fircore (FIRCORE a, int nc, double* impulse)
 {
-	// FFT geometry depends on size, not coefficient count. Retain the three
-	// shared FFTW plans and only resize the partition/mask storage. The channel
-	// collectives quiesce dataflow around this operation.
+	EnterCriticalSection (&a->calc);
+	// A coefficient-count change preserves the FFT geometry and plans.
 	dealloc_fircore_partitions (a);
 	_aligned_free (a->impulse);
 	_aligned_free (a->imp);
@@ -499,18 +613,23 @@ void setNc_fircore (FIRCORE a, int nc, double* impulse)
 	a->impulse = (double *) malloc0 (a->nc * sizeof (complex));
 	memcpy (a->impulse, impulse, a->nc * sizeof (complex));
 	calc_fircore (a, 1);
+	LeaveCriticalSection (&a->calc);
 }
 
 void setMp_fircore (FIRCORE a, int mp)
 {
-	if (a->mp == mp)
-		return;
-	a->mp = mp;
-	calc_fircore (a, 1);
+	EnterCriticalSection (&a->calc);
+	if (a->mp != mp)
+	{
+		a->mp = mp;
+		calc_fircore (a, 1);
+	}
+	LeaveCriticalSection (&a->calc);
 }
 
 void setUpdate_fircore (FIRCORE a)
 {
+	EnterCriticalSection (&a->calc);
 	if (a->masks_ready)
 	{
 		EnterCriticalSection (&a->update);
@@ -518,4 +637,5 @@ void setUpdate_fircore (FIRCORE a)
 		LeaveCriticalSection (&a->update);
 		a->masks_ready = 0;
 	}
+	LeaveCriticalSection (&a->calc);
 }

@@ -2,6 +2,7 @@
 
 using System.Diagnostics;
 using Zeus.Contracts;
+using Zeus.Dsp.Wdsp;
 
 namespace Zeus.Server;
 
@@ -23,7 +24,9 @@ internal sealed record DiversitySnrResult(string Outcome, string Message, StateD
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     DiversityAutoTrial? AutoTrial = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
-    bool AutoDiversityDisabled = false);
+    bool AutoDiversityDisabled = false,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    DiversityAutoNullReport? AutoNull = null);
 
 internal sealed record DiversityNoiseSample(string Source, long? LowHz, long? HighHz,
     double? Antenna2VoiceChangeDb, double? Antenna2NoiseChangeDb)
@@ -38,7 +41,9 @@ internal sealed record DiversityNoiseSample(string Source, long? LowHz, long? Hi
 
     internal string Describe()
     {
-        string where = Source == "adjacent" && LowHz is long low && HighHz is long high
+        string where = Source == "wdsp-passband" ? "WDSP found shared interference inside the receive passband."
+            : Source == "wdsp" ? "WDSP sampled shared noise outside the receive passband."
+            : Source == "adjacent" && LowHz is long low && HighHz is long high
             ? FormattableString.Invariant($"Sampled background at {low / 1e6:F6}–{high / 1e6:F6} MHz.")
             : "Sampled background between words in RX1.";
         if (Antenna2VoiceChangeDb is not double voice || Antenna2NoiseChangeDb is not double noise) return where;
@@ -77,7 +82,9 @@ public partial class DspPipelineService
     private long _divImpulseMonitoredFrames, _divProtectedAdc0Samples, _divProtectedAdc1Samples;
     private long _diversityTrackingGeneration;
     private CancellationTokenSource? _diversityTrackingTrial;
-    private sealed record ActiveDiversitySnrCapture(DiversitySnrCapture Capture, DiversityMeasurementContext Context);
+    private sealed record AutoNullRequest(long ShiftHz, Action<DiversityAutoNullReport> Report);
+    private sealed record ActiveDiversitySnrCapture(DiversitySnrCapture Capture, DiversityMeasurementContext Context,
+        DiversitySnrCapture.TrainNull? TrainNull);
     private ActiveDiversitySnrCapture? _diversitySnrCapture;
     internal string? DiversityTraceDirectory { get; set; }
 
@@ -179,8 +186,9 @@ public partial class DspPipelineService
                     || !_radio.DiversityMeasurementIsCurrent(expected))
                     return Status("stale", "Reception changed before automatic tracking could start.");
                 if (ReportedDiversityComparisonAntenna().HasValue) return Comparing();
-                if (!adaptive && Volatile.Read(ref _diversityImpulseFit) is { Session: not null } prior)
-                    Interlocked.CompareExchange(ref _diversityImpulseFit, prior with { Session = null, Plan = null }, prior);
+                if (!adaptive && Volatile.Read(ref _diversityImpulseFit) is { Adaptive: true } prior)
+                    Interlocked.CompareExchange(ref _diversityImpulseFit, prior.Guard.LimitOnly ? null
+                        : prior with { Session = null, Plan = null, Adaptive = false }, prior);
                 lock (_diversityComparisonGate)
                     UpdateListeningAntenna(expected, generation, null);
             }
@@ -190,6 +198,7 @@ public partial class DspPipelineService
 
             List<DiversitySnrEstimator.VoiceRejection>? rejectedVoiceCaptures = null;
             DiversitySnrCapture? autoBaselineCapture = null;
+            DiversityAutoNullReport? nullReport = null;
             var captured = voice ? await CaptureVoiceAsync()
                 : await CaptureDiversityEstimateAsync(action, state.SampleRate, low, high,
                     expected, targetOffset, carrierToleranceHz, token, searchPassband: searchPassband);
@@ -265,6 +274,7 @@ public partial class DspPipelineService
                             voiceHistory: history, useAdjacentNoise: trackingVoice || (manual && reduceNoiseFloor), adaptiveBands: adaptive,
                             incumbentBands: adaptive && Volatile.Read(ref _diversityImpulseFit) is { } audible
                                 && audible.Context == expected && ActiveBandPlan() == audible.Plan ? audible.Plan : null,
+                            autoNull: autoDiversity ? new(DiversityShiftHz(state), value => nullReport = value) : null,
                             reportWeight: record is null ? null : record.Weight);
                         if (record is not null) record.Outcome = measurement.Failure?.Message ?? (measurement.Estimate is null
                             ? VoiceGate(rejection) : measurement.Estimate.VoicePrimaryRx.HasValue ? "single-observed" : "baseline-voice");
@@ -274,6 +284,17 @@ public partial class DspPipelineService
                         if (autoListening && trackingVoice && (measurement.Failure is not null && !gap
                             || rejection.Gate is "PhaseDisagreement" or "ChangingBackground"))
                             Volatile.Write(ref _diversityImpulseFit, null);
+                        if (adaptive && measurement is { Estimate: null, Failure: null })
+                        {
+                            // An inconclusive speech capture cannot calibrate a
+                            // substitute antenna. It can still support limiting.
+                            lock (_diversityComparisonGate)
+                            {
+                                captureToken.ThrowIfCancellationRequested();
+                                if (!ReportedDiversityComparisonAntenna().HasValue)
+                                    MonitorUncalibratedCrashes(expected, generation, state.SampleRate);
+                            }
+                        }
                         if (history?.JoinedCaptures == true && measurement.Estimate is not null)
                             _log.LogInformation("dsp.diversity.voice-baseline verified adjacent captures ending on attempt={Attempt}", attempt);
                         if (gap && attempt < captureLimit)
@@ -309,7 +330,7 @@ public partial class DspPipelineService
                         : ExplainRepeatedVoiceRejection(rejectedVoiceCaptures) ?? "Could not verify a better mix from these samples. Try the next phrase and pause, or select the interference with Null."
                     : carrierHz.HasValue
                         ? "No unique steady carrier was detected at the selected frequency."
-                    : "Tune a steady, narrow signal into the receive passband.") with { Sweep = sweepReport };
+                    : "Tune a steady, narrow signal into the receive passband.") with { Sweep = sweepReport, AutoNull = nullReport };
             long? measuredCarrierHz = voice ? null : center - (long)Math.Round(estimate.CarrierOffsetHz);
             bool canCompareRf = estimate.VoicePrimaryRx is null || TryGetNoiseReferenceTransfer(estimate, out _, out _);
             if (sweepReport is not null && !canCompareRf)
@@ -340,7 +361,7 @@ public partial class DspPipelineService
                     if (autoDiversity)
                     {
                         var probe = await ProbeAutoDiversityAsync(expected, estimate, generation, state.SampleRate,
-                            low, high, speechBand, center, autoBaselineCapture!, adaptiveDiversity!, token);
+                            low, high, speechBand, center, DiversityShiftHz(state), autoBaselineCapture!, adaptiveDiversity!, token);
                         if (probe.Result is { } terminal) return terminal;
                         report = probe.Report;
                         if (report is not null && !await adaptiveDiversity!(token)) return DisableAutoDiversity();
@@ -348,7 +369,7 @@ public partial class DspPipelineService
                         // digital fit as well as the proposed RF settings.
                         if (report is { Outcome: "unverified" })
                             return Status("stale", "Waiting for another voice sample at the saved ADC settings.")
-                                with { AutoTrial = report, UsedVoice = true };
+                                with { AutoTrial = report, UsedVoice = true, AutoNull = nullReport };
                     }
                     lock (_diversityComparisonGate)
                     {
@@ -365,7 +386,7 @@ public partial class DspPipelineService
                             else if (listeningResult.Outcome == "no-improvement")
                                 UpdateListeningAntenna(expected, generation, estimate.ListeningDecision);
                             if (listeningResult.Outcome is "applied" or "no-improvement")
-                                UpdateImpulseFit(expected, generation, estimate, state.SampleRate);
+                                UpdateImpulseFit(expected, generation, estimate, state.SampleRate, adaptive: adaptive);
                             if (adaptive && estimate.AdaptivePlan is { HeldOutAntenna1SnrDb: double soloA,
                                 HeldOutAntenna2SnrDb: double soloB } plan && ActiveBandPlan() == plan)
                             {
@@ -403,6 +424,8 @@ public partial class DspPipelineService
                         }
                         trace?.Write(new(expected.Adc0Attenuation, expected.Adc1Attenuation), "original-pair", 0,
                             expected.Config.ReferenceRx, "decision", listeningResult.Outcome);
+                        if (nullReport is not null)
+                            listeningResult = listeningResult with { AutoNull = nullReport.ForResult(estimate, listeningResult) };
                         if (report is not null) listeningResult = listeningResult with { AutoTrial = report };
                         return sweepReport?.Attach(listeningResult) ?? listeningResult;
                     }
@@ -595,23 +618,46 @@ public partial class DspPipelineService
         Action<DiversitySnrEstimator.VoiceRejection>? reportVoiceRejection = null,
         DiversitySnrEstimator.VoiceEvidenceHistory? voiceHistory = null, bool useAdjacentNoise = false,
         Action<DiversityVoiceWeightScore>? reportWeight = null, bool adaptiveBands = false,
-        DiversityBandPlan? incumbentBands = null)
+        DiversityBandPlan? incumbentBands = null, AutoNullRequest? autoNull = null)
     {
         bool applying = action != DiversitySnrAction.Measure;
         try
         {
+            // Both estimators see the same training IQ and run asynchronously.
+            // Never carry a null across a gap, retune or physical pad change.
+            using var wideband = autoNull is null ? null
+                : WdspAutoNull.TryCreate(sampleRate, expected.Config.ReferenceRx, low, high);
+            using var passband = autoNull is null ? null
+                : WdspAutoNull.TryCreatePassbandAuto(sampleRate, expected.Config.ReferenceRx, low, high, autoNull.ShiftHz);
+            void Feed(ReadOnlySpan<double> a, ReadOnlySpan<double> b)
+            {
+                wideband?.Feed(a, b);
+                passband?.Feed(a, b);
+            }
+            bool available = wideband is not null || passband is not null;
+            bool borrowed = preparedCapture?.Completion.Task.IsCompletedSuccessfully == true;
             var (capture, failure) = await CaptureDiversitySamplesAsync(sampleRate, high - low, expected,
-                applying, speechBand.HasValue ? DiversitySnrCapture.VoiceWindowCount : DiversitySnrCapture.WindowCount, token, preparedCapture);
+                applying, speechBand.HasValue ? DiversitySnrCapture.VoiceWindowCount : DiversitySnrCapture.WindowCount,
+                token, preparedCapture, available ? Feed : null);
             if (capture is null) return (null, failure);
 
+            // A concurrent SNR meter may have completed the entire capture
+            // before tracking began. Reuse it without waiting for more speech.
+            if (borrowed && available)
+                await ReplayNullTrainingAsync(capture, sampleRate, wideband, passband, Feed, token);
+            var floor = DiversityNullCandidate.Read(wideband);
+            var channel = DiversityNullCandidate.Read(passband);
             if (!capture.NearPreviousWindow) voiceHistory?.Clear();
             var estimate = speechBand is { } band
                 ? DiversitySnrEstimator.AnalyzeVoice(capture, sampleRate, low, high, expected.Config, token, band,
-                    reportVoiceRejection, voiceHistory, useAdjacentNoise, reportWeight, adaptiveBands, incumbentBands)
+                    reportVoiceRejection, voiceHistory, useAdjacentNoise, reportWeight, adaptiveBands, incumbentBands,
+                    floor?.Weight, channel?.Weight, allowShortPauses: autoNull is not null)
                 : DiversitySnrEstimator.Analyze(capture, sampleRate, low, high, expected.Config,
                     action, token, targetOffset, carrierToleranceHz, passbandMask, searchPassband);
             failure = DiversityCaptureFailure(capture, expected, applying);
-            return failure is null ? (estimate, null) : (null, failure);
+            if (failure is not null) return (null, failure);
+            autoNull?.Report(DiversityAutoNullReport.Describe(estimate?.NoiseFitSource, floor, channel, available));
+            return (estimate, null);
         }
         finally
         {
@@ -619,12 +665,37 @@ public partial class DspPipelineService
         }
     }
 
+    // ANULL drops a new FFT frame while its worker is busy. Pace only the
+    // borrowed buffer, off the receive thread, for at most one frame period
+    // per submission. Both learners use the same FFT size at a given rate.
+    private static async Task ReplayNullTrainingAsync(DiversitySnrCapture capture, int sampleRate,
+        WdspAutoNull? wideband, WdspAutoNull? passband, DiversitySnrCapture.TrainNull feed, CancellationToken token)
+    {
+        int frame = (wideband ?? passband!).FrameSamples;
+        var duration = TimeSpan.FromSeconds((double)frame / sampleRate);
+        int block = capture.TrainingBlockLength;
+        for (int start = 0; start < capture.Antenna1.Length; start += 2 * block)
+        {
+            for (int i = start; i + 2 * frame <= start + block; i += 2 * frame)
+            {
+                token.ThrowIfCancellationRequested();
+                int? floorCount = wideband?.ProcessedFrames, bandCount = passband?.ProcessedFrames;
+                long sent = Stopwatch.GetTimestamp();
+                feed(capture.Antenna1.AsSpan(i, 2 * frame), capture.Antenna2.AsSpan(i, 2 * frame));
+                while (Stopwatch.GetElapsedTime(sent) < duration
+                    && (wideband?.ProcessedFrames == floorCount && floorCount.HasValue
+                        || passband?.ProcessedFrames == bandCount && bandCount.HasValue))
+                    await Task.Delay(1, token);
+            }
+        }
+    }
+
     private async Task<(DiversitySnrCapture? Capture, DiversitySnrResult? Failure)> CaptureDiversitySamplesAsync(
         int sampleRate, long width, DiversityMeasurementContext expected, bool applying, int windows,
-        CancellationToken token, DiversitySnrCapture? preparedCapture = null)
+        CancellationToken token, DiversitySnrCapture? preparedCapture = null, DiversitySnrCapture.TrainNull? trainNull = null)
     {
         var capture = preparedCapture ?? new DiversitySnrCapture(sampleRate, width, windows);
-        Volatile.Write(ref _diversitySnrCapture, new(capture, expected));
+        Volatile.Write(ref _diversitySnrCapture, new(capture, expected, trainNull));
         bool complete;
         try
         {
@@ -1267,15 +1338,19 @@ public partial class DspPipelineService
 
     private static (long Low, long High) RawDiversityBandHz(StateDto state, (int Low, int High) band)
     {
-        long center = DiversityRfCenterHz(state);
-        long shift = CwOffset.EffectiveLoHz(state.Mode, state.VfoHz) - center
-            + (state.RitEnabled ? state.RitHz : 0);
+        long shift = DiversityShiftHz(state);
         // WDSP's receive modes use negative raw complex frequency for USB
         // and positive for LSB (NativeSidebandAndPassband_RetainWantedBeforeQualityComparison
         // in tests/Zeus.Dsp.Tests/NativeRxCalibrationTests.cs). Preserve raw Q
         // polarity so the fitted phase matches the real combiner.
         return (-band.High - shift, -band.Low - shift);
     }
+
+    // Passband Auto needs the RF location of audio zero, even when
+    // receive tuning and the sampled stream center differ.
+    internal static long DiversityShiftHz(StateDto state) =>
+        CwOffset.EffectiveLoHz(state.Mode, state.VfoHz) - DiversityRfCenterHz(state)
+        + (state.RitEnabled ? state.RitHz : 0);
 
     private static long DiversityRfCenterHz(StateDto state) =>
         state.RadioLoHz > 0 ? state.RadioLoHz : state.VfoHz;
@@ -1318,10 +1393,35 @@ public partial class DspPipelineService
         }
     }
 
+    // Called under the tracking gate only after an enabled adaptive check.
+    // Renew only the limiter lease. Never extend an earlier speech calibration.
+    private void MonitorUncalibratedCrashes(DiversityMeasurementContext context, long generation, int sampleRate)
+    {
+        if (!context.CanMeasure || context.Config.Output != DiversityOutput.Combined || _keyed
+            || generation != Interlocked.Read(ref _diversityTrackingGeneration)
+            || !_radio.DiversityMeasurementIsCurrent(context) || _radio.DiversityMeasurementInputOverloaded(context)) return;
+
+        long now = Environment.TickCount64;
+        var previous = Volatile.Read(ref _diversityImpulseFit);
+        if (previous is not null && previous.Context == context && previous.Guard.SampleRate == sampleRate
+            && previous.EndsAtMs > now)
+        {
+            if (previous.Guard.LimitOnly)
+                Interlocked.CompareExchange(ref _diversityImpulseFit, previous with { EndsAtMs = now + 12_000 }, previous);
+            return;
+        }
+        var fit = new DiversityImpulseFit(context, new DiversityImpulseGuard(sampleRate, null), now + 12_000, Adaptive: true);
+        Volatile.Write(ref _diversityImpulseFit, fit);
+        if (_keyed || !_radio.DiversityMeasurementIsCurrent(context))
+            Interlocked.CompareExchange(ref _diversityImpulseFit, null, fit);
+        else _log.LogInformation("dsp.diversity.impulse outcome=limit-only context={Context} rateHz={RateHz}",
+            context.TuningGeneration, sampleRate);
+    }
+
     // Calibration belongs to the exact post-ATT input pair that yielded the
     // two independent voice measurements. A quiet poll never extends its life.
     private void UpdateImpulseFit(DiversityMeasurementContext context, long generation,
-        DiversitySnrEstimator.Estimate estimate, int sampleRate, DiversityAttenuationPair? pair = null)
+        DiversitySnrEstimator.Estimate estimate, int sampleRate, DiversityAttenuationPair? pair = null, bool adaptive = false)
     {
         if (estimate.CandidateDb.HasValue)
             context = context with { Config = context.Config with { Gain = estimate.Gain, PhaseDeg = estimate.PhaseDeg } };
@@ -1335,7 +1435,13 @@ public partial class DspPipelineService
             : _radio.DiversityMeasurementInputOverloaded(context) ? "overload" : null;
         if (estimate.VoiceTransfer is not { } transfer || invalid is not null)
         {
-            Volatile.Write(ref _diversityImpulseFit, null);
+            if (adaptive && invalid is null)
+            {
+                if (Volatile.Read(ref _diversityImpulseFit) is { Guard.LimitOnly: false })
+                    Volatile.Write(ref _diversityImpulseFit, null);
+                MonitorUncalibratedCrashes(context, generation, sampleRate);
+            }
+            else Volatile.Write(ref _diversityImpulseFit, null);
             LogFit(invalid ?? estimate.VoiceTransferRejection ?? "single-observed");
             return;
         }
@@ -1355,7 +1461,7 @@ public partial class DspPipelineService
                 plan.Bands.Length, plan.NoiseReductionDb, plan.VoiceChangeDb, plan.SnrImprovementDb);
         }
         var fit = new DiversityImpulseFit(context, new DiversityImpulseGuard(sampleRate, transfer),
-            Environment.TickCount64 + 12_000, session, plan);
+            Environment.TickCount64 + 12_000, session, plan, adaptive);
         Volatile.Write(ref _diversityImpulseFit, fit);
         if (_keyed || generation != Interlocked.Read(ref _diversityTrackingGeneration)
             || !_radio.DiversityMeasurementIsCurrent(context))
@@ -1449,6 +1555,6 @@ public partial class DspPipelineService
         if (_keyed || !_divEnabled)
             active.Capture.Invalidate();
         else
-            active.Capture.Capture(in frame);
+            active.Capture.Capture(in frame, active.TrainNull);
     }
 }

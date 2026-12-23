@@ -28,238 +28,517 @@ warren@pratt.one
 
 struct _ch ch[MAX_CHANNELS];
 
-void start_thread (int channel) {
-  HANDLE handle = (HANDLE) _beginthread(wdspmain, 0, (void *)(uintptr_t)channel);
-  //SetThreadPriority(handle, THREAD_PRIORITY_HIGHEST);
+static void start_thread (int channel)
+{
+	InterlockedBitTestAndSet (&ch[channel].main_alive, 0);
+	if (_beginthread (wdspmain, 0, (void *)(uintptr_t)channel) == (uintptr_t)-1)
+	{
+		InterlockedBitTestAndReset (&ch[channel].main_alive, 0);
+		SetEvent (ch[channel].iob.p->Evt_MainExited);
+		InterlockedBitTestAndSet (&ch[channel].thread_failed, 0);
+		dprintf ("WDSP:  channel %d:  its DSP thread could not be started\n", channel);
+	}
 }
 
-void pre_main_build (int channel) {
-  if (ch[channel].in_rate  >= ch[channel].dsp_rate) {
-    ch[channel].dsp_insize  = ch[channel].dsp_size * (ch[channel].in_rate  / ch[channel].dsp_rate);
-  } else {
-    ch[channel].dsp_insize  = ch[channel].dsp_size / (ch[channel].dsp_rate /  ch[channel].in_rate);
-  }
+static void pre_main_build (int channel)
+{
+	if (ch[channel].in_rate  >= ch[channel].dsp_rate)
+		ch[channel].dsp_insize  = ch[channel].dsp_size * (ch[channel].in_rate  / ch[channel].dsp_rate);
+	else
+		ch[channel].dsp_insize  = ch[channel].dsp_size / (ch[channel].dsp_rate /  ch[channel].in_rate);
 
-  if (ch[channel].out_rate >= ch[channel].dsp_rate) {
-    ch[channel].dsp_outsize = ch[channel].dsp_size * (ch[channel].out_rate / ch[channel].dsp_rate);
-  } else {
-    ch[channel].dsp_outsize = ch[channel].dsp_size / (ch[channel].dsp_rate / ch[channel].out_rate);
-  }
+	if (ch[channel].out_rate >= ch[channel].dsp_rate)
+		ch[channel].dsp_outsize = ch[channel].dsp_size * (ch[channel].out_rate / ch[channel].dsp_rate);
+	else
+		ch[channel].dsp_outsize = ch[channel].dsp_size / (ch[channel].dsp_rate / ch[channel].out_rate);
 
-  if (ch[channel].in_rate  >= ch[channel].out_rate) {
-    ch[channel].out_size  = ch[channel].in_size  / (ch[channel].in_rate  / ch[channel].out_rate);
-  } else {
-    ch[channel].out_size  = ch[channel].in_size  * (ch[channel].out_rate /  ch[channel].in_rate);
-  }
+	if (ch[channel].in_rate  >= ch[channel].out_rate)
+		ch[channel].out_size    = ch[channel].in_size  / (ch[channel].in_rate  / ch[channel].out_rate);
+	else
+		ch[channel].out_size    = ch[channel].in_size  * (ch[channel].out_rate /  ch[channel].in_rate);
 
-  InitializeCriticalSectionAndSpinCount ( &ch[channel].csDSP, 2500 );
-  InitializeCriticalSectionAndSpinCount ( &ch[channel].csEXCH,  2500 );
-  InterlockedBitTestAndReset (&ch[channel].flushflag, 0);
-  create_iobuffs (channel);
+	InterlockedBitTestAndReset (&ch[channel].flushflag, 0);
+	InterlockedExchange (&ch[channel].thread_failed, 0);
+	create_iobuffs (channel);
 }
 
-void post_main_build (int channel) {
-  InterlockedBitTestAndSet (&ch[channel].run, 0);
-  start_thread (channel);
+static void pre_main_destroy (int channel);
+static void post_main_destroy (int channel);
 
-  if (ch[channel].state == 1) {
-    InterlockedBitTestAndSet (&ch[channel].exchange, 0);
-  }
+static void post_main_build (int channel)
+{
+	InterlockedBitTestAndSet (&ch[channel].run, 0);
+	start_thread (channel);
+	if (ch[channel].state == 1)
+		InterlockedBitTestAndSet (&ch[channel].exchange, 0);
 }
 
-void build_channel (int channel) {
-  pre_main_build (channel);
-  create_main (channel);
-  post_main_build (channel);
+static void build_channel (int channel)
+{
+	pre_main_build (channel);
+	create_main (channel);
+	post_main_build (channel);
 }
 
-PORT
-void OpenChannel (int channel, int in_size, int dsp_size, int input_samplerate, int dsp_rate, int output_samplerate,
-                  int type, int state, double tdelayup, double tslewup, double tdelaydown, double tslewdown, int bfo) {
-  ch[channel].in_size = in_size;
-  ch[channel].dsp_size = dsp_size;
-  ch[channel].in_rate = input_samplerate;
-  ch[channel].dsp_rate = dsp_rate;
-  ch[channel].out_rate = output_samplerate;
-  ch[channel].type = type;
-  ch[channel].state = state;
-  ch[channel].tdelayup = tdelayup;
-  ch[channel].tslewup = tslewup;
-  ch[channel].tdelaydown = tdelaydown;
-  ch[channel].tslewdown = tslewdown;
-  ch[channel].bfo = bfo;
-  InterlockedBitTestAndReset (&ch[channel].exchange, 0);
-  build_channel (channel);
-
-  if (ch[channel].state) {
-    InterlockedBitTestAndSet (&ch[channel].iob.pc->slew.upflag, 0);
-    InterlockedBitTestAndSet (&ch[channel].iob.ch_upslew, 0);
-    InterlockedBitTestAndReset (&ch[channel].iob.pc->exec_bypass, 0);
-    InterlockedBitTestAndSet (&ch[channel].exchange, 0);
-  }
-
-#if !defined(linux) && !defined(__APPLE__) && !defined(_M_ARM64) && !defined(__aarch64__)
-  // _MM_SET_FLUSH_ZERO_MODE is an x86 SSE-only perf hint (denormals→zero in
-  // the MXCSR). It does not exist on ARM64 toolchains (MSVC clang-cl, gcc,
-  // clang) and the header <xmmintrin.h> isn't available there either, so the
-  // call is gated out for Windows-on-ARM and aarch64 in addition to the
-  // pre-existing linux/Apple gates. ARM64 cores have an analogous flush-to-
-  // zero bit in FPCR (FZ); WDSP / HL2 do not depend on FTZ for correctness
-  // and we deliberately leave FPCR at the OS default rather than introducing
-  // an architecture-specific intrinsic here.
-  _MM_SET_FLUSH_ZERO_MODE (_MM_FLUSH_ZERO_ON);
-#endif
+static int check_channel (int channel, int want_open)
+{
+	if (channel < 0 || channel >= MAX_CHANNELS)
+		return WDSP_ERR_CHANNEL;
+	if (want_open && !ch[channel].open)
+		return WDSP_ERR_NOT_OPEN;
+	if (!want_open && ch[channel].open)
+		return WDSP_ERR_OPEN;
+	return WDSP_OK;
 }
 
-void pre_main_destroy (int channel) {
-  IOB a = ch[channel].iob.pc;
-  InterlockedBitTestAndReset (&ch[channel].exchange, 0);
-  InterlockedBitTestAndReset (&ch[channel].run, 0);
-  InterlockedBitTestAndSet (&ch[channel].iob.pc->exec_bypass, 0);
-  ReleaseSemaphore (a->Sem_BuffReady, 1, 0);
-  Sleep (25);
+static int check_type (int type)
+{
+	return (type == 0 || type == 1) ? WDSP_OK : WDSP_ERR_TYPE;
 }
 
-void post_main_destroy (int channel) {
-  destroy_iobuffs (channel);
-  DeleteCriticalSection ( &ch[channel].csEXCH  );
-  DeleteCriticalSection ( &ch[channel].csDSP );
+static int check_time (double time)
+{
+	return (time >= 0.0 && time <= 10.0) ? WDSP_OK : WDSP_ERR_PARAM;
 }
 
-PORT
-void CloseChannel (int channel) {
-  pre_main_destroy (channel);
-  destroy_main (channel);
-  post_main_destroy (channel);
+static int whole_multiple (int a, int b)
+{
+	return (a >= b) ? (a % b == 0) : (b % a == 0);
 }
 
-void flushChannel (void* p) {
-  int channel = (int)(uintptr_t)p;
-  IOB a = ch[channel].iob.pc;
-
-  while (!InterlockedAnd(&a->flush_bypass, 0xffffffff)) {
-    WaitForSingleObject(a->Sem_Flush, INFINITE);
-
-    if (!InterlockedAnd(&a->flush_bypass, 0xffffffff)) {
-      EnterCriticalSection(&ch[channel].csDSP);
-      EnterCriticalSection(&ch[channel].csEXCH);
-      flush_iobuffs(channel);
-      InterlockedBitTestAndSet(&a->exec_bypass, 0);
-      flush_main(channel);
-      LeaveCriticalSection(&ch[channel].csEXCH);
-      LeaveCriticalSection(&ch[channel].csDSP);
-      InterlockedBitTestAndReset(&ch[channel].flushflag, 0);
-    }
-  }
-
-  InterlockedBitTestAndReset(&a->flush_bypass, 0);
+static int derived_size (int size, int from_rate, int to_rate, long long* result)
+{
+	if (to_rate >= from_rate)
+	{
+		*result = (long long)size * (to_rate / from_rate);
+		return 1;
+	}
+	*result = size / (from_rate / to_rate);
+	return (size % (from_rate / to_rate)) == 0;
 }
 
-/********************************************************************************************************
-*                                                   *
-*                   Channel Properties                        *
-*                                                   *
-********************************************************************************************************/
-
-PORT
-void SetType (int channel, int type) {
-  // no need to rebuild buffers; but we did anyway
-  if (type != ch[channel].type) {
-    CloseChannel (channel);
-    ch[channel].type = type;
-    build_channel (channel);
-  }
+static long long max_ll (long long a, long long b)
+{
+	return (a > b) ? a : b;
 }
 
-PORT
-void SetInputBuffsize (int channel, int in_size) {
-  // we do not rebuild main here since it didn't change
-  if (in_size != ch[channel].in_size) {
-    pre_main_destroy (channel);
-    post_main_destroy (channel);
-    ch[channel].in_size = in_size;
-    pre_main_build (channel);
-    post_main_build (channel);
-  }
+static int check_config (int in_size, int dsp_size, int in_rate, int dsp_rate, int out_rate)
+{
+	const long long max_size = 1 << 24;
+	long long dsp_insize, dsp_outsize, out_size, ring, zeros;
+	if (in_size <= 0 || dsp_size <= 0)
+		return WDSP_ERR_SIZE;
+	if (in_rate <= 0 || dsp_rate <= 0 || out_rate <= 0)
+		return WDSP_ERR_RATE;
+	if (!is_pow2 (dsp_size) || dsp_size > WDSP_MAX_DSP_SIZE)
+		return WDSP_ERR_SIZE;
+	if (!whole_multiple (in_rate, dsp_rate) || !whole_multiple (out_rate, dsp_rate) || !whole_multiple (in_rate, out_rate))
+		return WDSP_ERR_RATE;
+	if (!derived_size (dsp_size, dsp_rate, in_rate,  &dsp_insize)
+	 || !derived_size (dsp_size, dsp_rate, out_rate, &dsp_outsize)
+	 || !derived_size (in_size,  in_rate,  out_rate, &out_size))
+		return WDSP_ERR_SIZE;
+	if (in_size > max_size || dsp_size > max_size || dsp_insize > max_size || dsp_outsize > max_size || out_size > max_size)
+		return WDSP_ERR_SIZE;
+	if (dsp_insize < 2 || dsp_outsize < 2 || out_size < 1 || (dsp_insize & 1) || (dsp_outsize & 1))
+		return WDSP_ERR_SIZE;
+	ring = DSP_MULT * max_ll (in_size, dsp_insize);
+	if (ring % in_size || ring % dsp_insize)
+		return WDSP_ERR_SIZE;
+	ring  = DSP_MULT * max_ll (out_size, dsp_outsize);
+	zeros = (DSP_MULT - 1) * max_ll (out_size, dsp_outsize);
+	if (ring % out_size || ring % dsp_outsize || zeros % dsp_outsize)
+		return WDSP_ERR_SIZE;
+	return WDSP_OK;
+}
+
+int check_filter_nc (int channel, int type, int nc)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if (ch[channel].type != type)
+		return WDSP_ERR_TYPE;
+	if (!is_pow2 (nc) || nc > WDSP_MAX_NC)
+		return WDSP_ERR_PARAM;
+	return WDSP_OK;
+}
+
+int unit_open (int channel, int type)
+{
+	return channel >= 0 && channel < MAX_CHANNELS && ch[channel].open && ch[channel].type == type;
 }
 
 PORT
-void SetDSPBuffsize (int channel, int dsp_size) {
-  if (dsp_size != ch[channel].dsp_size) {
-    int oldstate = SetChannelState (channel, 0, 1);
-    pre_main_destroy (channel);
-    post_main_destroy (channel);
-    ch[channel].dsp_size = dsp_size;
-    pre_main_build (channel);
-    setDSPBuffsize_main (channel);
-    post_main_build (channel);
-    SetChannelState (channel, oldstate, 0);
-  }
+int OpenChannel (int channel, int in_size, int dsp_size, int input_samplerate, int dsp_rate, int output_samplerate,
+	int type, int state, double tdelayup, double tslewup, double tdelaydown, double tslewdown, int bfo)
+{
+	int rc;
+	if ((rc = check_channel (channel, 0)) != WDSP_OK)
+		return rc;
+	if ((rc = check_type (type)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (in_size, dsp_size, input_samplerate, dsp_rate, output_samplerate)) != WDSP_OK)
+		return rc;
+	if ((state != 0 && state != 1) || check_time (tdelayup) || check_time (tslewup) || check_time (tdelaydown) || check_time (tslewdown))
+		return WDSP_ERR_PARAM;
+	ch[channel].in_size = in_size;
+	ch[channel].dsp_size = dsp_size;
+	ch[channel].in_rate = input_samplerate;
+	ch[channel].dsp_rate = dsp_rate;
+	ch[channel].out_rate = output_samplerate;
+	ch[channel].type = type;
+	ch[channel].state = state;
+	ch[channel].tdelayup = tdelayup;
+	ch[channel].tslewup = tslewup;
+	ch[channel].tdelaydown = tdelaydown;
+	ch[channel].tslewdown = tslewdown;
+	ch[channel].bfo = bfo;
+	InterlockedBitTestAndReset (&ch[channel].exchange, 0);
+	InitializeCriticalSectionAndSpinCount ( &ch[channel].csDSP, 2500 );
+	InitializeCriticalSectionAndSpinCount ( &ch[channel].csEXCH,  2500 );
+	build_channel (channel);
+	if (_InterlockedAnd (&ch[channel].thread_failed, 3))
+	{
+		pre_main_destroy (channel);
+		destroy_main (channel);
+		post_main_destroy (channel);
+		DeleteCriticalSection ( &ch[channel].csEXCH  );
+		DeleteCriticalSection ( &ch[channel].csDSP );
+		return WDSP_ERR_THREAD;
+	}
+	if (ch[channel].state)
+	{
+		InterlockedBitTestAndSet (&ch[channel].iob.p->slew.upflag, 0);
+		InterlockedBitTestAndSet (&ch[channel].iob.ch_upslew, 0);
+		InterlockedBitTestAndReset (&ch[channel].iob.p->exec_bypass, 0);
+		InterlockedBitTestAndSet (&ch[channel].exchange, 0);
+	}
+	ch[channel].open = 1;
+	return WDSP_OK;
+}
+
+static void pre_main_destroy (int channel)
+{
+	IOB a = ch[channel].iob.p;
+	InterlockedBitTestAndReset (&ch[channel].exchange, 0);
+	InterlockedBitTestAndReset (&ch[channel].run, 0);
+	InterlockedBitTestAndSet (&a->exec_bypass, 0);
+	ReleaseSemaphore (a->Sem_BuffReady, 1, 0);
+	const double end = wdsp_seconds () + 1.0;
+	while (WaitForSingleObject (a->Evt_MainExited, 1) != WAIT_OBJECT_0 && wdsp_seconds () < end)
+	{
+		ReleaseSemaphore (a->Sem_BuffReady, 1, 0);
+	}
+	if (a->flush_running)
+	{
+		InterlockedBitTestAndSet (&a->flush_bypass, 0);
+		ReleaseSemaphore (a->Sem_Flush, 1, 0);
+		WaitForSingleObject (a->Evt_FlushExited, INFINITE);
+	}
+}
+
+static void post_main_destroy (int channel)
+{
+	destroy_iobuffs (channel);
 }
 
 PORT
-void SetInputSamplerate (int channel, int in_rate) {
-  // no re-build of main required
-  if (in_rate != ch[channel].in_rate) {
-    pre_main_destroy (channel);
-    post_main_destroy (channel);
-    ch[channel].in_rate = in_rate;
-    pre_main_build (channel);
-    setInputSamplerate_main (channel);
-    post_main_build (channel);
-  }
+int CloseChannel (int channel)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	ch[channel].open = 0;
+	InterlockedBitTestAndReset (&ch[channel].exchange, 0);
+	EnterCriticalSection (&ch[channel].csEXCH);
+	LeaveCriticalSection (&ch[channel].csEXCH);
+	pre_main_destroy (channel);
+	destroy_main (channel);
+	post_main_destroy (channel);
+	DeleteCriticalSection ( &ch[channel].csEXCH  );
+	DeleteCriticalSection ( &ch[channel].csDSP );
+	return WDSP_OK;
+}
+
+void flushChannel (void* p)
+{
+	int channel = (int)(uintptr_t)p;
+	IOB a = ch[channel].iob.p;
+	wdsp_set_thread_name ("Wflush", channel);
+	while (!InterlockedAnd(&a->flush_bypass, 0xffffffff))
+	{
+		WaitForSingleObject(a->Sem_Flush, INFINITE);
+		if (!InterlockedAnd(&a->flush_bypass, 0xffffffff))
+		{
+			EnterCriticalSection(&ch[channel].csDSP);
+			EnterCriticalSection(&ch[channel].csEXCH);
+			flush_iobuffs(channel);
+			InterlockedBitTestAndSet(&a->exec_bypass, 0);
+			flush_main(channel);
+			LeaveCriticalSection(&ch[channel].csEXCH);
+			LeaveCriticalSection(&ch[channel].csDSP);
+			InterlockedBitTestAndReset(&ch[channel].flushflag, 0);
+			SetEvent (a->Evt_Flushed);
+		}
+	}
+	InterlockedBitTestAndReset(&a->flush_bypass, 0);
+	SetEvent (a->Evt_FlushExited);
+}
+
+static int end_rebuild (int channel, int oldstate)
+{
+	if (_InterlockedAnd (&ch[channel].thread_failed, 3))
+		return WDSP_ERR_THREAD;
+	SetChannelState (channel, oldstate, 0);
+	return WDSP_OK;
+}
+
+static int threads_failed (int channel)
+{
+	return _InterlockedAnd (&ch[channel].thread_failed, 3) != 0;
 }
 
 PORT
-void SetDSPSamplerate (int channel, int dsp_rate) {
-  if (dsp_rate != ch[channel].dsp_rate) {
-    int oldstate = SetChannelState (channel, 0, 1);
-    pre_main_destroy (channel);
-    post_main_destroy (channel);
-    ch[channel].dsp_rate = dsp_rate;
-    pre_main_build (channel);
-    setDSPSamplerate_main (channel);
-    post_main_build (channel);
-    SetChannelState (channel, oldstate, 0);
-  }
+int SetType (int channel, int type)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_type (type)) != WDSP_OK)
+		return rc;
+	if (type != ch[channel].type || threads_failed (channel))
+	{
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		destroy_main (channel);
+		post_main_destroy (channel);
+		ch[channel].type = type;
+		build_channel (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
 }
 
 PORT
-void SetOutputSamplerate (int channel, int out_rate) {
-  // no re-build of main required
-  if (out_rate != ch[channel].out_rate) {
-    pre_main_destroy (channel);
-    post_main_destroy (channel);
-    ch[channel].out_rate = out_rate;
-    pre_main_build (channel);
-    setOutputSamplerate_main (channel);
-    post_main_build (channel);
-  }
+int SetInputBuffsize (int channel, int in_size)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (in_size, ch[channel].dsp_size, ch[channel].in_rate, ch[channel].dsp_rate, ch[channel].out_rate)) != WDSP_OK)
+		return rc;
+	if (in_size != ch[channel].in_size || threads_failed (channel))
+	{
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		post_main_destroy (channel);
+		ch[channel].in_size = in_size;
+		pre_main_build (channel);
+		post_main_build (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
 }
 
 PORT
-void SetAllRates (int channel, int in_rate, int dsp_rate, int out_rate) {
-  if ((in_rate != ch[channel].in_rate) || (dsp_rate != ch[channel].dsp_rate) || (out_rate != ch[channel].out_rate)) {
-    pre_main_destroy (channel);
-    post_main_destroy (channel);
-    ch[channel].in_rate  = in_rate;
-    ch[channel].dsp_rate = dsp_rate;
-    ch[channel].out_rate = out_rate;
-    pre_main_build (channel);
-    setInputSamplerate_main (channel);
-    setDSPSamplerate_main (channel);
-    setOutputSamplerate_main (channel);
-    post_main_build (channel);
-  }
+int SetDSPBuffsize (int channel, int dsp_size)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (ch[channel].in_size, dsp_size, ch[channel].in_rate, ch[channel].dsp_rate, ch[channel].out_rate)) != WDSP_OK)
+		return rc;
+	if (dsp_size != ch[channel].dsp_size || threads_failed (channel))
+	{
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		post_main_destroy (channel);
+		ch[channel].dsp_size = dsp_size;
+		pre_main_build (channel);
+		setDSPBuffsize_main (channel);
+		post_main_build (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
+}
+
+PORT
+int SetInputSamplerate (int channel, int in_rate)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (ch[channel].in_size, ch[channel].dsp_size, in_rate, ch[channel].dsp_rate, ch[channel].out_rate)) != WDSP_OK)
+		return rc;
+	if (in_rate != ch[channel].in_rate || threads_failed (channel))
+	{
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		post_main_destroy (channel);
+		ch[channel].in_rate = in_rate;
+		pre_main_build (channel);
+		setInputSamplerate_main (channel);
+		post_main_build (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
+}
+
+PORT
+int SetDSPSamplerate (int channel, int dsp_rate)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (ch[channel].in_size, ch[channel].dsp_size, ch[channel].in_rate, dsp_rate, ch[channel].out_rate)) != WDSP_OK)
+		return rc;
+	if (dsp_rate != ch[channel].dsp_rate || threads_failed (channel))
+	{
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		post_main_destroy (channel);
+		ch[channel].dsp_rate = dsp_rate;
+		pre_main_build (channel);
+		setDSPSamplerate_main (channel);
+		post_main_build (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
+}
+
+PORT
+int SetOutputSamplerate (int channel, int out_rate)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (ch[channel].in_size, ch[channel].dsp_size, ch[channel].in_rate, ch[channel].dsp_rate, out_rate)) != WDSP_OK)
+		return rc;
+	if (out_rate != ch[channel].out_rate || threads_failed (channel))
+	{
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		post_main_destroy (channel);
+		ch[channel].out_rate = out_rate;
+		pre_main_build (channel);
+		setOutputSamplerate_main (channel);
+		post_main_build (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
+}
+
+PORT
+int SetAllRates (int channel, int in_rate, int dsp_rate, int out_rate)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (ch[channel].in_size, ch[channel].dsp_size, in_rate, dsp_rate, out_rate)) != WDSP_OK)
+		return rc;
+	if ((in_rate != ch[channel].in_rate) || (dsp_rate != ch[channel].dsp_rate) || (out_rate != ch[channel].out_rate)
+		|| threads_failed (channel))
+	{
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		post_main_destroy (channel);
+		ch[channel].in_rate  = in_rate;
+		ch[channel].dsp_rate = dsp_rate;
+		ch[channel].out_rate = out_rate;
+		pre_main_build (channel);
+		setInputSamplerate_main (channel);
+		setDSPSamplerate_main (channel);
+		setOutputSamplerate_main (channel);
+		post_main_build (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
+}
+
+PORT
+int SetChannelSizesAndRates (int channel, int in_size, int dsp_size, int in_rate, int dsp_rate, int out_rate)
+{
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_config (in_size, dsp_size, in_rate, dsp_rate, out_rate)) != WDSP_OK)
+		return rc;
+	if ((in_size != ch[channel].in_size) || (dsp_size != ch[channel].dsp_size) || (in_rate != ch[channel].in_rate)
+		|| (dsp_rate != ch[channel].dsp_rate) || (out_rate != ch[channel].out_rate) || threads_failed (channel))
+	{
+		int new_dsp_size = (dsp_size != ch[channel].dsp_size);
+		int new_in_rate  = (in_rate  != ch[channel].in_rate);
+		int new_dsp_rate = (dsp_rate != ch[channel].dsp_rate);
+		int new_out_rate = (out_rate != ch[channel].out_rate);
+		int oldstate = SetChannelState (channel, 0, 1);
+		pre_main_destroy (channel);
+		post_main_destroy (channel);
+		ch[channel].in_size  = in_size;
+		ch[channel].dsp_size = dsp_size;
+		ch[channel].in_rate  = in_rate;
+		ch[channel].dsp_rate = dsp_rate;
+		ch[channel].out_rate = out_rate;
+		pre_main_build (channel);
+		if (new_dsp_size)
+			setDSPBuffsize_main (channel);
+		if (new_in_rate)
+			setInputSamplerate_main (channel);
+		if (new_dsp_rate)
+			setDSPSamplerate_main (channel);
+		if (new_out_rate)
+			setOutputSamplerate_main (channel);
+		post_main_build (channel);
+		return end_rebuild (channel, oldstate);
+	}
+	return WDSP_OK;
+}
+
+static int wait_flushflag (int channel, double seconds)
+{
+	IOB a = ch[channel].iob.p;
+	const double end = wdsp_seconds () + seconds;
+	while (_InterlockedAnd (&ch[channel].flushflag, 1))
+	{
+		double left = end - wdsp_seconds ();
+		if (left <= 0.0)
+			return 0;
+		WaitForSingleObject (a->Evt_Flushed, (DWORD)(1000.0 * left) + 1);
+	}
+	return 1;
+}
+
+static void wait_turnoff (int channel)
+{
+	IOB a = ch[channel].iob.p;
+	if (!wait_flushflag (channel, 0.100))
+	{
+		InterlockedBitTestAndReset (&ch[channel].exchange, 0);
+		EnterCriticalSection (&ch[channel].csEXCH);
+		if (_InterlockedAnd (&a->slew.downflag, 1))
+		{
+			InterlockedBitTestAndReset (&a->slew.downflag, 0);
+			ReleaseSemaphore (a->Sem_Flush, 1, 0);
+		}
+		LeaveCriticalSection (&ch[channel].csEXCH);
+		if (!wait_flushflag (channel, 1.000))
+			InterlockedBitTestAndReset (&ch[channel].flushflag, 0);
+	}
 }
 
 PORT
 int SetChannelState (int channel, int state, int dmode)
 {
-	IOB a = ch[channel].iob.pc;
-	int prior_state = ch[channel].state;
-	int count = 0;
-	const int timeout = 100;
+	IOB a;
+	int prior_state, rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if (state != 0 && state != 1)
+		return WDSP_ERR_PARAM;
+	if (state == 1 && _InterlockedAnd (&ch[channel].thread_failed, 3))
+		return WDSP_ERR_THREAD;
+	a = ch[channel].iob.p;
+	prior_state = ch[channel].state;
 	if (ch[channel].state != state)
 	{
 		ch[channel].state = state;
@@ -269,97 +548,88 @@ int SetChannelState (int channel, int state, int dmode)
 			InterlockedBitTestAndSet (&a->slew.downflag, 0);
 			InterlockedBitTestAndSet (&ch[channel].flushflag, 0);
 			if (dmode)
-			{
-				while (_InterlockedAnd (&ch[channel].flushflag, 1) && count < timeout) 
-				{
-					Sleep(1);
-					count++;
-				}
-			}
-			if (count >= timeout)
-			{
-				InterlockedBitTestAndReset (&ch[channel].exchange, 0);
-				InterlockedBitTestAndReset (&ch[channel].flushflag, 0);
-				InterlockedBitTestAndReset (&a->slew.downflag, 0);
-			}
+				wait_turnoff (channel);
 			break;
 		case 1:
-			// if a turn-off is still in progress, wait for it to complete before beginning the turn-on
-			while (_InterlockedAnd (&ch[channel].flushflag, 1) && count < timeout)
-			{
-				Sleep(1);
-				count++;
-			}
-			if (count >= timeout)
-			{
-				InterlockedBitTestAndReset (&ch[channel].exchange, 0);
-				InterlockedBitTestAndReset (&ch[channel].flushflag, 0);
-				InterlockedBitTestAndReset (&a->slew.downflag, 0);
-			}
+			wait_turnoff (channel);
 			InterlockedBitTestAndSet (&a->slew.upflag, 0);
 			InterlockedBitTestAndSet (&ch[channel].iob.ch_upslew, 0);
-			InterlockedBitTestAndReset (&ch[channel].iob.pc->exec_bypass, 0);
+			InterlockedBitTestAndReset (&a->exec_bypass, 0);
 			InterlockedBitTestAndSet (&ch[channel].exchange, 0);
 			break;
 		}
 	}
 	else if (state == 0 && dmode)
-	{	// already OFF; if a turn-off begun with dmode == 0 is still in progress, wait for it to complete
-		while (_InterlockedAnd (&ch[channel].flushflag, 1) && count < timeout)
-		{
-			Sleep(1);
-			count++;
-		}
-		if (count >= timeout)
-		{
-			InterlockedBitTestAndReset (&ch[channel].exchange, 0);
-			InterlockedBitTestAndReset (&ch[channel].flushflag, 0);
-			InterlockedBitTestAndReset (&a->slew.downflag, 0);
-		}
+	{
+		wait_turnoff (channel);
 	}
 	return prior_state;
 }
 
 PORT
-void SetChannelTDelayUp (int channel, double time) {
-  IOB a;
-  EnterCriticalSection (&ch[channel].csEXCH);
-  a = ch[channel].iob.pc;
-  ch[channel].tdelayup = time;
-  a->slew.ndelup = (int)(ch[a->channel].tdelayup * ch[a->channel].in_rate);
-  flush_slews (a);
-  LeaveCriticalSection (&ch[channel].csEXCH);
+int SetChannelTDelayUp (int channel, double time)
+{
+	IOB a;
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_time (time)) != WDSP_OK)
+		return rc;
+	EnterCriticalSection (&ch[channel].csEXCH);
+	a = ch[channel].iob.p;
+	ch[channel].tdelayup = time;
+	update_slews (a);
+	LeaveCriticalSection (&ch[channel].csEXCH);
+	return WDSP_OK;
 }
 
 PORT
-void SetChannelTSlewUp (int channel, double time) {
-  IOB a;
-  EnterCriticalSection (&ch[channel].csEXCH);
-  a = ch[channel].iob.pc;
-  ch[channel].tslewup = time;
-  destroy_slews (a);
-  create_slews (a);
-  LeaveCriticalSection (&ch[channel].csEXCH);
+int SetChannelTSlewUp (int channel, double time)
+{
+	IOB a;
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_time (time)) != WDSP_OK)
+		return rc;
+	EnterCriticalSection (&ch[channel].csEXCH);
+	a = ch[channel].iob.p;
+	ch[channel].tslewup = time;
+	update_slews (a);
+	LeaveCriticalSection (&ch[channel].csEXCH);
+	return WDSP_OK;
 }
 
 PORT
-void SetChannelTDelayDown (int channel, double time) {
-  IOB a;
-  EnterCriticalSection (&ch[channel].csEXCH);
-  a = ch[channel].iob.pc;
-  ch[channel].tdelaydown = time;
-  a->slew.ndeldown = (int)(ch[a->channel].tdelaydown * ch[a->channel].out_rate);
-  flush_slews (a);
-  LeaveCriticalSection (&ch[channel].csEXCH);
+int SetChannelTDelayDown (int channel, double time)
+{
+	IOB a;
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_time (time)) != WDSP_OK)
+		return rc;
+	EnterCriticalSection (&ch[channel].csEXCH);
+	a = ch[channel].iob.p;
+	ch[channel].tdelaydown = time;
+	update_slews (a);
+	LeaveCriticalSection (&ch[channel].csEXCH);
+	return WDSP_OK;
 }
 
 PORT
-void SetChannelTSlewDown (int channel, double time) {
-  IOB a;
-  EnterCriticalSection (&ch[channel].csEXCH);
-  a = ch[channel].iob.pc;
-  ch[channel].tslewdown = time;
-  destroy_slews (a);
-  create_slews (a);
-  LeaveCriticalSection (&ch[channel].csEXCH);
+int SetChannelTSlewDown (int channel, double time)
+{
+	IOB a;
+	int rc;
+	if ((rc = check_channel (channel, 1)) != WDSP_OK)
+		return rc;
+	if ((rc = check_time (time)) != WDSP_OK)
+		return rc;
+	EnterCriticalSection (&ch[channel].csEXCH);
+	a = ch[channel].iob.p;
+	ch[channel].tslewdown = time;
+	update_slews (a);
+	LeaveCriticalSection (&ch[channel].csEXCH);
+	return WDSP_OK;
 }

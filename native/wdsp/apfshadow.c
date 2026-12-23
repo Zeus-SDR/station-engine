@@ -2,7 +2,7 @@
 
 This file is part of a program that implements a Software-Defined Radio.
 
-Copyright (C) 2025 Warren Pratt, NR0V
+Copyright (C) 2025, 2026 Warren Pratt, NR0V
 
 This program is free software; you can redistribute it and/or
 modify it under the terms of the GNU General Public License
@@ -25,176 +25,191 @@ warren@pratt.one
 
 #include "comm.h"
 
-APFSHADOW create_apfshadow (int selection, int run, double f_center, double bandwidth, double gain) {
-  APFSHADOW a = (APFSHADOW)malloc0 (sizeof (apfshadow));
-  a->selection = selection;
-  a->run = run;
-  a->f_center = f_center;
-  a->bandwidth = bandwidth;
-  a->gain = gain;
-  return a;
+typedef struct _apfshadow
+{
+	int selection;
+	int run;
+	double f_center;
+	double bandwidth;
+	double gain;
+} apfshadow, *APFSHADOW;
+
+APFSHADOW create_apfshadow (int selection, int run, double f_center, double bandwidth, double gain)
+{
+	APFSHADOW a = (APFSHADOW)malloc0 (sizeof (apfshadow));
+	a->selection = selection;
+	a->run = run;
+	a->f_center = f_center;
+	a->bandwidth = bandwidth;
+	a->gain = gain;
+	return a;
 }
 
-void destroy_apfshadow (APFSHADOW a) {
-  _aligned_free (a);
-}
-
-PORT
-void SetRXASPCWSelection (int channel, int selection) {
-  APFSHADOW a = rxa[channel].apfshadow.p;
-
-  if (a->selection != selection) {
-    a->selection = selection;
-
-    switch (a->selection) {
-    case 0: // Double-pole
-      SetRXAMatchedRun (channel, 0);
-      SetRXAGaussianRun (channel, 0);
-      SetRXABiQuadRun (channel, 0);
-      SetRXADoublepoleFreqs (channel, a->f_center, a->bandwidth);
-      SetRXADoublepoleGain (channel, a->gain);
-      SetRXADoublepoleRun (channel, a->run);
-      break;
-
-    case 1: // Matched
-      SetRXADoublepoleRun (channel, 0);
-      SetRXAGaussianRun (channel, 0);
-      SetRXABiQuadRun (channel, 0);
-      SetRXAMatchedFreqs (channel, a->f_center, a->bandwidth);
-      SetRXAMatchedGain (channel, sqrt (2.0) * a->gain);
-      SetRXAMatchedRun (channel, a->run);
-      break;
-
-    case 2: // Gaussian
-      SetRXADoublepoleRun (channel, 0);
-      SetRXAMatchedRun (channel, 0);
-      SetRXABiQuadRun (channel, 0);
-      SetRXAGaussianFreqs (channel, a->f_center, a->bandwidth);
-      SetRXAGaussianGain (channel, sqrt (2.0) * a->gain);
-      SetRXAGaussianRun (channel, a->run);
-      break;
-
-    case 3: // Bi-quad
-      SetRXADoublepoleRun (channel, 0);
-      SetRXAMatchedRun (channel, 0);
-      SetRXAGaussianRun (channel, 0);
-      SetRXABiQuadFreq (channel, a->f_center);
-      SetRXABiQuadBandwidth (channel, a->bandwidth);
-      SetRXABiQuadGain (channel, a->gain);
-      SetRXABiQuadRun (channel, a->run);
-      break;
-
-    default:
-      break;
-    }
-  }
+void destroy_apfshadow (APFSHADOW a)
+{
+	_aligned_free (a);
 }
 
 PORT
-void SetRXASPCWRun (int channel, int run) {
-  APFSHADOW a = rxa[channel].apfshadow.p;
-  a->run = run;
-
-  switch (a->selection) {
-  case 0: // Double-pole
-    SetRXADoublepoleRun (channel, a->run);
-    break;
-
-  case 1: // Matched
-    SetRXAMatchedRun (channel, a->run);
-    break;
-
-  case 2: // Gaussian
-    SetRXAGaussianRun (channel, a->run);
-    break;
-
-  case 3: // Bi-quad
-    SetRXABiQuadRun (channel, a->run);
-    break;
-
-  default:
-    break;
-  }
+void SetRXASPCWSelection (int channel, int selection)
+{
+	if (!unit_open (channel, 0)) return;
+	if (selection < 0 || selection > 3) return;
+	APFSHADOW a = rxa[channel].apfshadow.p;
+	EnterCriticalSection (&ch[channel].csDSP);
+	if (a->selection != selection)
+	{
+		a->selection = selection;
+		switch (a->selection)
+		{
+		case 0:
+			SetRXAMatchedRun (channel, 0);
+			SetRXAGaussianRun (channel, 0);
+			SetRXABiQuadRun (channel, 0);
+			SetRXADoublepoleFreqs (channel, a->f_center, a->bandwidth);
+			SetRXADoublepoleGain (channel, a->gain);
+			SetRXADoublepoleRun (channel, a->run);
+			break;
+		case 1:
+			SetRXADoublepoleRun (channel, 0);
+			SetRXAGaussianRun (channel, 0);
+			SetRXABiQuadRun (channel, 0);
+			SetRXAMatchedFreqs (channel, a->f_center, a->bandwidth);
+			SetRXAMatchedGain (channel, sqrt (2.0) * a->gain);
+			SetRXAMatchedRun (channel, a->run);
+			break;
+		case 2:
+			SetRXADoublepoleRun (channel, 0);
+			SetRXAMatchedRun (channel, 0);
+			SetRXABiQuadRun (channel, 0);
+			SetRXAGaussianFreqs (channel, a->f_center, a->bandwidth);
+			SetRXAGaussianGain (channel, sqrt (2.0) * a->gain);
+			SetRXAGaussianRun (channel, a->run);
+			break;
+		case 3:
+			SetRXADoublepoleRun (channel, 0);
+			SetRXAMatchedRun (channel, 0);
+			SetRXAGaussianRun (channel, 0);
+			SetRXABiQuadFreq (channel, a->f_center);
+			SetRXABiQuadBandwidth (channel, a->bandwidth);
+			SetRXABiQuadGain (channel, a->gain);
+			SetRXABiQuadRun (channel, a->run);
+			break;
+		default:
+			break;
+		}
+	}
+	LeaveCriticalSection (&ch[channel].csDSP);
 }
 
 PORT
-void SetRXASPCWFreq (int channel, double f_center) {
-  APFSHADOW a = rxa[channel].apfshadow.p;
-  a->f_center = f_center;
-
-  switch (a->selection) {
-  case 0: // Double-pole
-    SetRXADoublepoleFreqs (channel, a->f_center, a->bandwidth);
-    break;
-
-  case 1: // Matched
-    SetRXAMatchedFreqs (channel, a->f_center, a->bandwidth);
-    break;
-
-  case 2: // Gaussian
-    SetRXAGaussianFreqs (channel, a->f_center, a->bandwidth);
-    break;
-
-  case 3: // Bi-quad
-    SetRXABiQuadFreq (channel, a->f_center);
-    break;
-
-  default:
-    break;
-  }
+void SetRXASPCWRun (int channel, int run)
+{
+	if (!unit_open (channel, 0)) return;
+	APFSHADOW a = rxa[channel].apfshadow.p;
+	EnterCriticalSection (&ch[channel].csDSP);
+	a->run = run;
+	switch (a->selection)
+	{
+	case 0:
+		SetRXADoublepoleRun (channel, a->run);
+		break;
+	case 1:
+		SetRXAMatchedRun (channel, a->run);
+		break;
+	case 2:
+		SetRXAGaussianRun (channel, a->run);
+		break;
+	case 3:
+		SetRXABiQuadRun (channel, a->run);
+		break;
+	default:
+		break;
+	}
+	LeaveCriticalSection (&ch[channel].csDSP);
 }
 
 PORT
-void SetRXASPCWBandwidth (int channel, double bandwidth) {
-  APFSHADOW a = rxa[channel].apfshadow.p;
-  a->bandwidth = bandwidth;
-
-  switch (a->selection) {
-  case 0: // Double-pole
-    SetRXADoublepoleFreqs (channel, a->f_center, a->bandwidth);
-    break;
-
-  case 1: // Matched
-    SetRXAMatchedFreqs (channel, a->f_center, a->bandwidth);
-    break;
-
-  case 2: // Gaussian
-    SetRXAGaussianFreqs (channel, a->f_center, a->bandwidth);
-    break;
-
-  case 3: // Bi-quad
-    SetRXABiQuadBandwidth (channel, a->bandwidth);
-    break;
-
-  default:
-    break;
-  }
+void SetRXASPCWFreq (int channel, double f_center)
+{
+	if (!unit_open (channel, 0)) return;
+	if (!is_finite (f_center)) return;
+	APFSHADOW a = rxa[channel].apfshadow.p;
+	EnterCriticalSection (&ch[channel].csDSP);
+	a->f_center = f_center;
+	switch (a->selection)
+	{
+	case 0:
+		SetRXADoublepoleFreqs (channel, a->f_center, a->bandwidth);
+		break;
+	case 1:
+		SetRXAMatchedFreqs (channel, a->f_center, a->bandwidth);
+		break;
+	case 2:
+		SetRXAGaussianFreqs (channel, a->f_center, a->bandwidth);
+		break;
+	case 3:
+		SetRXABiQuadFreq (channel, a->f_center);
+		break;
+	default:
+		break;
+	}
+	LeaveCriticalSection (&ch[channel].csDSP);
 }
 
 PORT
-void SetRXASPCWGain (int channel, double gain) {
-  APFSHADOW a = rxa[channel].apfshadow.p;
-  a->gain = gain;
-
-  switch (a->selection) {
-  case 0: // Double-pole
-    SetRXADoublepoleGain (channel, a->gain);
-    break;
-
-  case 1: // Matched
-    SetRXAMatchedGain (channel, sqrt(2.0) * a->gain);
-    break;
-
-  case 2: // Gaussian
-    SetRXAGaussianGain (channel, sqrt(2.0) * a->gain);
-    break;
-
-  case 3: // Bi-quad
-    SetRXABiQuadGain (channel, a->gain);
-    break;
-
-  default:
-    break;
-  }
+void SetRXASPCWBandwidth (int channel, double bandwidth)
+{
+	if (!unit_open (channel, 0)) return;
+	if (!is_finite (bandwidth)) return;
+	if (!(bandwidth > 0.0)) return;
+	APFSHADOW a = rxa[channel].apfshadow.p;
+	EnterCriticalSection (&ch[channel].csDSP);
+	a->bandwidth = bandwidth;
+	switch (a->selection)
+	{
+	case 0:
+		SetRXADoublepoleFreqs (channel, a->f_center, a->bandwidth);
+		break;
+	case 1:
+		SetRXAMatchedFreqs (channel, a->f_center, a->bandwidth);
+		break;
+	case 2:
+		SetRXAGaussianFreqs (channel, a->f_center, a->bandwidth);
+		break;
+	case 3:
+		SetRXABiQuadBandwidth (channel, a->bandwidth);
+		break;
+	default:
+		break;
+	}
+	LeaveCriticalSection (&ch[channel].csDSP);
 }
 
+PORT
+void SetRXASPCWGain (int channel, double gain)
+{
+	if (!unit_open (channel, 0)) return;
+	if (!is_finite (gain)) return;
+	APFSHADOW a = rxa[channel].apfshadow.p;
+	EnterCriticalSection (&ch[channel].csDSP);
+	a->gain = gain;
+	switch (a->selection)
+	{
+	case 0:
+		SetRXADoublepoleGain (channel, a->gain);
+		break;
+	case 1:
+		SetRXAMatchedGain (channel, sqrt(2.0) * a->gain);
+		break;
+	case 2:
+		SetRXAGaussianGain (channel, sqrt(2.0) * a->gain);
+		break;
+	case 3:
+		SetRXABiQuadGain (channel, a->gain);
+		break;
+	default:
+		break;
+	}
+	LeaveCriticalSection (&ch[channel].csDSP);
+}

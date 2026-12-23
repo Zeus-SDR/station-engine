@@ -2,7 +2,7 @@
 
 This file is part of a program that implements a Software-Defined Radio.
 
-Copyright (C) 2013, 2019, 2024 Warren Pratt, NR0V
+Copyright (C) 2013, 2019, 2024, 2026 Warren Pratt, NR0V
 
 This program is free software; you can redistribute it and/or
 modify it under the terms of the GNU General Public License
@@ -18,11 +18,13 @@ You should have received a copy of the GNU General Public License
 along with this program; if not, write to the Free Software
 Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-The author can be reached by email at  
+The author can be reached by email at
 
-warren@wpratt.com
+warren@pratt.one
 
 */
+
+#include "wdsp_platform.h"
 
 PORT void *malloc0 (int size);
 
@@ -44,8 +46,6 @@ extern void print_window_gain (const char* filename, int wintype, double inv_coh
 
 extern void print_deviation (const char* filename, double dpmax, double rate);
 
-PORT void print_buffer_parameters (const char* filename, int channel);
-
 extern void WriteAudioWDSP(double seconds, int rate, int size, double* indata, int mode, double gain);
 
 extern void WriteScaledAudio (
@@ -58,32 +58,8 @@ extern void WriteScaledAudio (
 #ifndef _bfcu_h
 #define _bfcu_h
 
-typedef struct _bfcu
-{
-	int id;
-	int min_size;
-	int max_size;
-	double rate;
-	double corner;
-	int points;
-	double* dataset[16];
-	int i_lower_corner;
-	int i_upper_corner;
-}bfcu, * BFCU;
+typedef struct _bfcu* BFCU;
 
-extern PORT int create_bfcu(int id, int min_size, int max_size, double rate, double corner, int points);
-
-extern PORT void destroy_bfcu(int id);
-
-extern PORT void getFilterCorners(int id, int* lower_index, int* upper_index);
-
-extern PORT void getFilterCurve(int id, int size, int w_type, int index_low, int index_high, double* segment);
-
-extern void test_bfcu();
-
-#if defined(linux) || defined(__APPLE__)
-#define dprintf wdsp_dprintf
-#endif
 extern void dprintf(const char* format, ...);
 
 extern char* uint32_to_bitstr(uint32_t n, char* buf);

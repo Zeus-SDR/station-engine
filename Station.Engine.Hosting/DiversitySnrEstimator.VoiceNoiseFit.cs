@@ -31,12 +31,12 @@ internal static partial class DiversitySnrEstimator
     }
 
     private static List<NoiseTrainingBand> QuietAdjacentTiles(SpectralBin[][] windows, int wideFirst,
-        (int First, int Last)[] tiles, Power passbandQuiet, int referenceRx, int passbandBins, double hzPerBin)
+        (int First, int Last)[] tiles, Power passbandQuiet, int quietWindows, int referenceRx, int passbandBins, double hzPerBin)
     {
         List<NoiseTrainingBand> result = [];
         var training = windows.Where((_, i) => i / 2 % 2 == 0).ToArray();
         if (referenceRx == 1) passbandQuiet = passbandQuiet.Swap();
-        var localDensity = passbandQuiet.Scale(1.0 / ((training.Length / 4) * passbandBins));
+        var localDensity = passbandQuiet.Scale(1.0 / (quietWindows * passbandBins));
         foreach (var (first, last) in tiles)
         {
             int width = last - first + 1;
@@ -106,11 +106,15 @@ internal static partial class DiversitySnrEstimator
         int Window(int index) => 4 * (index / 2) + index % 2 + (validation ? 2 : 0);
     }
 
-    private static bool HasQuietFloor(SpectralBin[][] windows, int[] quiet, Range activity)
+    private const int MinimumPauseWindows = 4;
+
+    private static bool HasQuietFloor(SpectralBin[][] windows, int[] quiet, Range activity, bool requireAll = false)
     {
         // A low-energy syllable or a weaker second speaker can fall into the
         // bottom quartile. Require repeatable, broadband pauses on both inputs.
-        if (quiet.Length < 4 || quiet.Max() - quiet.Min() < 5) return false;
+        if (quiet.Length < MinimumPauseWindows || quiet.Max() - quiet.Min() < 5) return false;
+        // With only four windows on a retry, each must look like background.
+        int allowedOutliers = requireAll ? 0 : 1;
         var (first, count) = activity.GetOffsetAndLength(windows[0].Length);
         var bins = new Power[count];
         var totals = new Power[quiet.Length];
@@ -131,7 +135,7 @@ internal static partial class DiversitySnrEstimator
             if (Math.Exp(logA / count) >= 0.32 * totals[j].A / count
                 && Math.Exp(logB / count) >= 0.32 * totals[j].B / count) noiseLike++;
         }
-        if (noiseLike < quiet.Length - 1 || totals.Max(p => p.A) > 1.8 * totals.Min(p => p.A)
+        if (noiseLike < quiet.Length - allowedOutliers || totals.Max(p => p.A) > 1.8 * totals.Min(p => p.A)
             || totals.Max(p => p.B) > 1.8 * totals.Min(p => p.B)) return false;
         // Correlated background can mask a quieter syllable on both inputs.
         // Check the supposed pauses again after projecting that background
@@ -152,7 +156,7 @@ internal static partial class DiversitySnrEstimator
                 double remaining = totals[j].WithWeight(residual);
                 if (remaining > 1e-10 * totals[j].A && Math.Exp(logPower / count) < 0.32 * remaining / count) structured++;
             }
-            if (structured > 1) return false;
+            if (structured > allowedOutliers) return false;
         }
         // A persistent formant band can be smooth within each FFT yet much
         // stronger than the surrounding voice spectrum in every quiet window.
@@ -163,9 +167,25 @@ internal static partial class DiversitySnrEstimator
             && subbands.Max(p => p.B) <= 4 * subbands.Min(p => p.B);
     }
 
+    private readonly record struct AutoNullCandidate(Complex Weight, string Source, string Stage);
+
+    private static IEnumerable<AutoNullCandidate> AutoNullCandidates(Complex? wideband, Complex? passband)
+    {
+        if (wideband is { Magnitude: > 0 and <= MaximumGain } floor)
+            yield return new(floor, "wdsp", "wdsp-training");
+        if (passband is { Magnitude: > 0 and <= MaximumGain } band)
+            yield return new(band, "wdsp-passband", "wdsp-passband-training");
+    }
+
+    // Allow a near tie against the analytic optimum only. Between the two
+    // learned nulls, prefer the higher training SNR and keep wideband on ties.
+    private static bool PreferAutoNull(double score, double before, double best, bool nativeLeader) =>
+        score - before >= MinimumImprovementDb
+        && (nativeLeader ? score > best : score >= best - LocalSnrLossToleranceDb);
+
     private static Estimate? FitQuietVoiceMix(List<NoiseTrainingBand> guards, (Power Signal, Power Noise) fit,
         (Power Signal, Power Noise) test, Complex incumbent, int referenceRx, Estimate measurement,
-        Action<DiversityVoiceWeightScore>? reportWeight)
+        Action<DiversityVoiceWeightScore>? reportWeight, IEnumerable<AutoNullCandidate> nulls)
     {
         // Use the quiet syllable windows even when all adjacent channels are
         // occupied. Freeze the winning training weight before viewing the
@@ -219,7 +239,20 @@ internal static partial class DiversitySnrEstimator
             void Trace(Complex weight, string stage, string outcome) =>
                 ReportVoiceWeight(reportWeight, stage, outcome, weight, fit, test, referenceRx, lowHz: band.LowHz, highHz: band.HighHz);
         }
-        if (selected is null) return null;
+        string? nullSource = null;
+        foreach (var (proposed, source, stage) in nulls)
+        {
+            double score = Snr(fit.Signal, fit.Noise, proposed) ?? double.NegativeInfinity;
+            bool accepted = PreferAutoNull(score, fitBefore, best, nullSource is not null);
+            ReportVoiceWeight(reportWeight, stage, accepted ? "provisional-leader" : "rejected",
+                proposed, fit, test, referenceRx);
+            if (!accepted) continue;
+            best = score;
+            winner = proposed;
+            nullSource = source;
+            selected = null;
+        }
+        if (nullSource is null && selected is null) return null;
         var after = Snr(test.Signal, test.Noise, winner);
         var total = Snr(fit.Signal + test.Signal, fit.Noise + test.Noise, winner);
         if (!(after - Before(test) >= MinimumImprovementDb)) { Final("held-out-snr-margin"); return null; }
@@ -231,8 +264,8 @@ internal static partial class DiversitySnrEstimator
             Gain = winner.Magnitude, PhaseDeg = winner.Phase * 180 / Math.PI,
             CandidateDb = total, HeldOutCandidateDb = after,
             VoiceNoiseReductionDb = after - measurement.HeldOutBestSoloDb,
-            NoiseFitSource = selected.LowHz.HasValue ? "adjacent" : "passband-pauses",
-            NoiseFitLowHz = selected.LowHz, NoiseFitHighHz = selected.HighHz,
+            NoiseFitSource = nullSource ?? (selected?.LowHz is not null ? "adjacent" : "passband-pauses"),
+            NoiseFitLowHz = selected?.LowHz, NoiseFitHighHz = selected?.HighHz,
             NoiseFitAdc1VoiceDeltaDb = ToDb(test.Signal.WithWeight(winner), referenceRx == 1 ? test.Signal.A : test.Signal.B),
             NoiseFitAdc1NoiseDeltaDb = ToDb(test.Noise.WithWeight(winner), referenceRx == 1 ? test.Noise.A : test.Noise.B),
         };

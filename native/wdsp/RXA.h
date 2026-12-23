@@ -79,7 +79,7 @@ struct _rxa
 	} rsmpin;
 	struct
 	{
-		RESAMPLE p;
+		HBResampler p;
 	} rsmpout;
 	struct
 	{
@@ -225,21 +225,10 @@ extern void setDSPSamplerate_rxa (int channel);
 
 extern void setDSPBuffsize_rxa (int channel);
 
-// RXA Properties
+extern int getMinNC_rxa (int channel);
 
-extern __declspec (dllexport) void SetRXAMode (int channel, int mode);
-
-extern void RXAResCheck (int channel);
-
-extern void RXAbp1Check (int channel, int amd_run, int snba_run, 
+extern void RXAbp1Check (int channel, int amd_run, int snba_run,
 	int emnr_run, int nnrbypass_run, int anf_run, int anr_run);
-
-// Zeus: the upstream signature above reads the NR3 / NR4 run flags from the
-// channel itself, so upstream callers are untouched. rnnr.c / sbnr.c call
-// this variant to pass their *pending* run value, exactly as the upstream
-// blocks do for their own flag.
-extern void RXAbp1CheckEx (int channel, int amd_run, int snba_run,
-	int emnr_run, int nnr_run, int anf_run, int anr_run, int rnnr_run, int sbnr_run);
 
 extern void RXAbp1Set (int channel);
 

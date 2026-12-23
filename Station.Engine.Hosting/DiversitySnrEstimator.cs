@@ -87,12 +87,15 @@ internal sealed class DiversitySnrCapture
         return false;
     }
 
-    internal void Capture(in IqFrame frame)
+    internal int TrainingBlockLength => 2 * WindowSize * 2; // two windows, interleaved I and Q
+    internal delegate void TrainNull(ReadOnlySpan<double> antenna1, ReadOnlySpan<double> antenna2);
+
+    internal void Capture(in IqFrame frame, TrainNull? trainNull = null)
     {
-        lock (_writer) WriteFrame(in frame);
+        lock (_writer) WriteFrame(in frame, trainNull);
     }
 
-    private void WriteFrame(in IqFrame frame)
+    private void WriteFrame(in IqFrame frame, TrainNull? trainNull)
     {
         if (Completion.Task.IsCompleted) return;
         var a = frame.InterleavedSamples.Span;
@@ -121,6 +124,20 @@ internal sealed class DiversitySnrCapture
         int length = Math.Min(a.Length, Antenna1.Length - _samplesWritten);
         a[..length].CopyTo(Antenna1.AsSpan(_samplesWritten));
         b[..length].CopyTo(Antenna2.AsSpan(_samplesWritten));
+        if (trainNull is not null)
+        {
+            // Match AnalyzeVoice's alternating pairs of windows. A packet may
+            // straddle a boundary. Never expose held-out IQ to the learner.
+            int block = TrainingBlockLength;
+            for (int i = 0; i < length;)
+            {
+                int offset = _samplesWritten + i;
+                int count = Math.Min(length - i, block - offset % block);
+                if (offset / block % 2 == 0)
+                    trainNull(a.Slice(i, count), b.Slice(i, count));
+                i += count;
+            }
+        }
         _samplesWritten += length;
         _previousSequence = frame.Sequence;
         if (_samplesWritten == Antenna1.Length)

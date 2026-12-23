@@ -154,12 +154,10 @@ static void ring_buffer_resize(rnnr_ring_buffer* rb, int new_capacity) {
 
 PORT
 void SetRXARNNRRun (int channel, int run) {
+  if (!unit_open (channel, 0)) return;
   RNNR a = rxa[channel].rnnr.p;
 
   if (a->run != run) {
-    RXAbp1CheckEx (channel, rxa[channel].amd.p->run, rxa[channel].snba.p->run,
-                 rxa[channel].emnr.p->run, getRun_nnrbypass (rxa[channel].nnrbypass.p), rxa[channel].anf.p->run, rxa[channel].anr.p->run,
-                 run, rxa[channel].sbnr.p->run); // NR3 + NR4 support
     EnterCriticalSection (&ch[channel].csDSP);
     a->run = run;
     RXAbp1Set (channel);
@@ -382,9 +380,9 @@ int RNNRmodelLoaded(void) {
 
 PORT
 void SetRXARNNRPosition(int channel, int position) {
+  if (!unit_open (channel, 0)) return;
   EnterCriticalSection(&ch[channel].csDSP);
   rxa[channel].rnnr.p->position = position;
   RXAbp1Set (channel);
   LeaveCriticalSection(&ch[channel].csDSP);
 }
-

@@ -18,7 +18,7 @@ You should have received a copy of the GNU General Public License
 along with this program; if not, write to the Free Software
 Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-The author can be reached by email at  
+The author can be reached by email at
 
 warren@pratt.one
 
@@ -27,7 +27,36 @@ warren@pratt.one
 #include "comm.h"
 #include "ps_memcorr.h"
 
-void calc_iqc (IQC a)
+typedef struct _iqc
+{
+	NS_Spline   *m_spline[2], *c_spline[2], *s_spline[2];
+	CurveEMA    m_calavg[2], c_calavg[2], s_calavg[2];
+	double      m_prev_y[2], c_prev_y[2], s_prev_y[2];
+
+	volatile long run;
+	volatile long busy;
+	int size;
+	double* in;
+	double* out;
+	double rate;
+	int cset;
+	double tup;
+	double* cup;
+	int count;
+	int ntup;
+	int state;
+	// Zeus: memory correction term (ps_memcorr.h), out += in * beta * D(in).
+	// beta is written by calcc through SetTXAiqcMemoryBeta under the
+	// channel's csDSP; exactly zero (the default) adds nothing.
+	double mem_beta_re;
+	double mem_beta_im;
+	double mem_prev_x2;			// |in|^2 of the previous sample, every state
+	double blk_inpk2;						// largest |input|^2 in the last block (publishPeak_iqc ())
+	double blk_outpk2;						// largest |output|^2 in the last block
+
+} iqc, *IQC;
+
+static void calc_iqc (IQC a)
 {
 	a->cset = 0;
 	a->count = 0;
@@ -35,13 +64,7 @@ void calc_iqc (IQC a)
 	a->busy = 0;
 	a->ntup = (int)(a->tup * a->rate);
 	a->cup = (double *) malloc0 ((a->ntup + 1) * sizeof (double));
-	double delta = PI / (double)a->ntup;
-	double theta = 0.0;
-	for (int i = 0; i <= a->ntup; i++)
-	{
-		a->cup[i] = 0.5 * (1.0 - cos (theta));
-		theta += delta;
-	}
+	cosine_ramp (a->cup, a->ntup, 0.0, 0);
 }
 
 IQC create_iqc (int run, int size, double* in, double* out, double rate, double tup)
@@ -75,7 +98,7 @@ void destroy_iqc (IQC a)
 
 void flush_iqc (IQC a)
 {
-	a->mem_prev_x2 = 0.0;
+
 }
 
 enum _iqcstate
@@ -91,6 +114,7 @@ enum _iqcstate
 
 void xiqc (IQC a)
 {
+	double ipk2 = 0.0, opk2 = 0.0;
 	if (_InterlockedAnd(&a->run, 1))
 	{
 		int cset, altset;
@@ -104,10 +128,10 @@ void xiqc (IQC a)
 		const double mem_dscale = ps_memcorr_dscale (a->rate);
 		for (int i = 0; i < a->size; i++)
 		{
-			double x2;
 			I = a->in[2 * i + 0];
 			Q = a->in[2 * i + 1];
-			x2 = I * I + Q * Q;
+			const double x2 = I * I + Q * Q;
+			if (x2 > ipk2) ipk2 = x2;
 			env = sqrt (x2);
 			cset = a->cset;
 			ym = get_mag_correction_ema  (&a->m_calavg[cset], env, &a->m_prev_y[cset]);
@@ -119,7 +143,7 @@ void xiqc (IQC a)
 			switch (a->state)
 			{
 			case RUN:
-			
+
 				break;
 			case BEGIN:
 				PRE0 = (1.0 - a->cup[a->count]) * I + a->cup[a->count] * PRE0;
@@ -173,20 +197,52 @@ void xiqc (IQC a)
 
 			{
 				double omag2 = PRE0 * PRE0 + PRE1 * PRE1;
-				if (omag2 > IQC_OUT_MAX * IQC_OUT_MAX) 
+				if (omag2 > IQC_OUT_MAX * IQC_OUT_MAX)
 				{
 					double sc = IQC_OUT_MAX / sqrt(omag2);
 					PRE0 *= sc;
 					PRE1 *= sc;
 				}
 			}
+			if (PRE0 * PRE0 + PRE1 * PRE1 > opk2) opk2 = PRE0 * PRE0 + PRE1 * PRE1;
 
 			a->out[2 * i + 0] = PRE0;
 			a->out[2 * i + 1] = PRE1;
 		}
 	}
-	else if (a->out != a->in)
-		memcpy (a->out, a->in, a->size * sizeof (complex));
+	else
+	{
+		for (int i = 0; i < a->size; i++)
+		{
+			double m2 = a->in[2 * i + 0] * a->in[2 * i + 0] + a->in[2 * i + 1] * a->in[2 * i + 1];
+			if (m2 > ipk2) ipk2 = m2;
+		}
+		opk2 = ipk2;
+		if (a->out != a->in)
+			memcpy (a->out, a->in, a->size * sizeof (complex));
+	}
+	a->blk_inpk2  = ipk2;
+	a->blk_outpk2 = opk2;
+}
+
+static void raise_peak (volatile long* dst, double pk2)
+{
+	double pk = sqrt (pk2);
+	long q, old;
+	if (!(pk < 100.0)) pk = 100.0;
+	q = (long)(pk * IQC_PEAK_SCALE);
+	old = InterlockedAnd (dst, 0x7FFFFFFF);
+	while (q > old)
+	{
+		long seen = InterlockedCompareExchange (dst, q, old);
+		if (seen == old) break;
+		old = seen;
+	}
+}
+void publishPeak_iqc (IQC a, volatile long* in_dst, volatile long* out_dst)
+{
+	raise_peak (in_dst,  a->blk_inpk2);
+	raise_peak (out_dst, a->blk_outpk2);
 }
 
 void setBuffers_iqc (IQC a, double* in, double* out)
@@ -207,11 +263,10 @@ void setSize_iqc (IQC a, int size)
 	a->size = size;
 }
 
-/********************************************************************************************************
-*																										*
-*											TXA Properties												*
-*																										*
-********************************************************************************************************/
+void clearBusy_iqc (IQC a)
+{
+	InterlockedBitTestAndReset (&a->busy, 0);
+}
 
 void GetTXAiqcValues (int channel, NS_Spline** m_spline, CurveEMA* m_calavg, double *m_prev_y,
 	                               NS_Spline** c_spline, CurveEMA* c_calavg, double *c_prev_y,
@@ -324,4 +379,3 @@ void SetTXAiqcEnd (int channel)
 	while (_InterlockedAnd (&a->busy, 1)) Sleep(1);
 	InterlockedBitTestAndReset (&txa[channel].iqc.p->run, 0);
 }
-

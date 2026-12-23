@@ -221,9 +221,15 @@ void setSize_osctrl (OSCTRL a, int size) {
 *                                                   *
 ********************************************************************************************************/
 
+int getRun_osctrl (OSCTRL a)
+{
+	return a->run;
+}
+
 #if !defined(WDSP_OSCTRL_CORE_TEST)
 PORT
 void SetTXAosctrlRun (int channel, int run) {
+  if (!unit_open (channel, 1)) return;
   if (txa[channel].osctrl.p->run != run) {
     EnterCriticalSection (&ch[channel].csDSP);
 
@@ -239,6 +245,7 @@ void SetTXAosctrlRun (int channel, int run) {
 
 PORT
 void SetTXAosctrlBandwidth (int channel, double bandwidth) {
+  if (!unit_open (channel, 1)) return;
   if (bandwidth == 3000.0 || bandwidth == 4000.0) {
     EnterCriticalSection (&ch[channel].csDSP);
 

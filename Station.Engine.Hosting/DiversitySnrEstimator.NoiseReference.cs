@@ -10,9 +10,49 @@ internal static partial class DiversitySnrEstimator
     // Bin matrices use A = wanted antenna and B = auxiliary throughout this path.
     private sealed record NoiseReferenceSpeech(Power Speech, Power Background, Power[] Excess, Power[] Quiet);
 
+    // A crash on the voice antenna can dominate the A/B activity ranking.
+    // Detect it outside the passband, independently on each partition. Require
+    // multiple tiles on each side on the same antenna so a nearby QSO or tone
+    // cannot discard a window. Leave the original IQ and listening mix intact.
+    private static SpectralBin[][] WithoutStatic(SpectralBin[][] partition, SpectralBin[][] wide, int wideFirst,
+        (int First, int Last)[] tiles, int first, bool validation)
+    {
+        var hits = new (int LowerA, int UpperA, int LowerB, int UpperB)[partition.Length];
+        var totals = new Power[partition.Length];
+        foreach (var (lo, hi) in tiles)
+        {
+            for (int i = 0; i < partition.Length; i++)
+            {
+                var row = wide[4 * (i / 2) + i % 2 + (validation ? 2 : 0)];
+                Power total = default;
+                for (int k = lo - wideFirst; k <= hi - wideFirst; k++) total += row[k].Power;
+                totals[i] = total;
+            }
+            double a = totals.Select(p => p.A).Order().ElementAt(totals.Length / 2);
+            double b = totals.Select(p => p.B).Order().ElementAt(totals.Length / 2);
+            for (int i = 0; i < partition.Length; i++)
+            {
+                if (a > 0 && totals[i].A > 4 * a)
+                {
+                    if (hi < first) hits[i].LowerA++;
+                    else hits[i].UpperA++;
+                }
+                if (b > 0 && totals[i].B > 4 * b)
+                {
+                    if (hi < first) hits[i].LowerB++;
+                    else hits[i].UpperB++;
+                }
+            }
+        }
+        var clean = partition.Where((_, i) => !(hits[i].LowerA >= 2 && hits[i].UpperA >= 2)
+            && !(hits[i].LowerB >= 2 && hits[i].UpperB >= 2)).ToArray();
+        // Do not cherry-pick evidence out of a sustained level change.
+        return clean.Length * 4 >= partition.Length * 3 ? clean : partition;
+    }
+
     private static Estimate? AnalyzeVoiceNoiseReference(SpectralBin[][] training, SpectralBin[][] validation,
-        Range activityBins, double hzPerBin, DiversityConfig config, CancellationToken token, bool requireQuieterMix = false,
-        Action<DiversityVoiceWeightScore>? reportWeight = null)
+        Range activityBins, double hzPerBin, DiversityConfig config, CancellationToken token, bool requireQuieterMix,
+        Action<DiversityVoiceWeightScore>? reportWeight, IEnumerable<AutoNullCandidate> nulls, bool allowShortPauses)
     {
         var first = Measure(0);
         var second = Measure(1);
@@ -21,9 +61,9 @@ internal static partial class DiversitySnrEstimator
 
         Estimate? Measure(int primary)
         {
-            var fit = MeasureNoiseReferenceSpeech(training, primary, activityBins, hzPerBin, token, requireQuieterMix);
+            var fit = MeasureNoiseReferenceSpeech(training, primary, activityBins, hzPerBin, token, requireQuieterMix, allowShortPauses);
             if (fit is null) return null;
-            var test = MeasureNoiseReferenceSpeech(validation, primary, activityBins, hzPerBin, token, requireQuieterMix);
+            var test = MeasureNoiseReferenceSpeech(validation, primary, activityBins, hzPerBin, token, requireQuieterMix, allowShortPauses);
             if (test is null || !SameVoiceSteering(fit.Background.Cross.Phase * 180 / Math.PI,
                 test.Background.Cross.Phase * 180 / Math.PI)) return null;
 
@@ -80,6 +120,22 @@ internal static partial class DiversitySnrEstimator
                 best = (programmed, correction, score);
                 Trace(programmed, "noise-reference-training", "provisional-leader");
             }
+            string? nullSource = null;
+            foreach (var (proposed, source, stage) in nulls)
+            {
+                // Express the WDSP weight with unity response on the voiced
+                // antenna before checking it against the quiet noise path.
+                var correction = wantedIsReference ? proposed : Complex.One / proposed;
+                if (SameVoiceSteering(quietMinimum.Phase * 180 / Math.PI, correction.Phase * 180 / Math.PI)
+                    && Snr(fit.Speech, fit.Background, correction) is double score
+                    && PreferAutoNull(score, BestAvailable(fitBefore, fitSolo, null), best?.Snr ?? double.NegativeInfinity, nullSource is not null)
+                    && PreservesWanted(fit, correction))
+                {
+                    best = (proposed, correction, score);
+                    nullSource = source;
+                }
+                Trace(proposed, stage, nullSource == source ? "provisional-leader" : "rejected");
+            }
             if (best is not { } winner) return requireQuieterMix ? measured : null;
             var (weight, cancellation, fitSnr) = winner;
             var totalSnr = Snr(total.Speech, total.Background, cancellation);
@@ -102,7 +158,7 @@ internal static partial class DiversitySnrEstimator
 
             return measured with { CandidateDb = totalSnr, HeldOutCandidateDb = testSnr,
                 Gain = weight.Magnitude, PhaseDeg = weight.Phase * 180 / Math.PI,
-                VoiceNoiseReductionDb = testReduction, NoiseFitSource = requireQuieterMix ? "passband-pauses" : null,
+                VoiceNoiseReductionDb = testReduction, NoiseFitSource = nullSource ?? (requireQuieterMix ? "passband-pauses" : null),
                 NoiseFitAdc1VoiceDeltaDb = requireQuieterMix && primary == 1 ? ToDb(Programmed(test.Speech, weight), test.Speech.A) : null,
                 NoiseFitAdc1NoiseDeltaDb = requireQuieterMix
                     ? ToDb(Programmed(test.Background, weight), primary == 1 ? test.Background.A : test.Background.B) : null };
@@ -154,7 +210,7 @@ internal static partial class DiversitySnrEstimator
     }
 
     private static NoiseReferenceSpeech? MeasureNoiseReferenceSpeech(SpectralBin[][] windows, int primary,
-        Range activityBins, double hzPerBin, CancellationToken token, bool requireQuieterMix)
+        Range activityBins, double hzPerBin, CancellationToken token, bool requireQuieterMix, bool allowShortPauses)
     {
         var scores = new double[windows.Length];
         for (int i = 0; i < windows.Length; i++)
@@ -169,7 +225,12 @@ internal static partial class DiversitySnrEstimator
         }
         var sorted = Enumerable.Range(0, windows.Length).OrderBy(i => scores[i]).ToArray();
         int count = windows.Length / 4;
-        if (requireQuieterMix && !HasQuietFloor(windows, sorted[..count], activityBins)) return null;
+        if (requireQuieterMix && !HasQuietFloor(windows, sorted[..count], activityBins))
+        {
+            if (!allowShortPauses || count <= MinimumPauseWindows) return null;
+            count = MinimumPauseWindows;
+            if (!HasQuietFloor(windows, sorted[..count], activityBins, requireAll: true)) return null;
+        }
         double quietLimit = scores[sorted[count - 1]], activeLimit = scores[sorted[^count]];
         if (activeLimit < 1.22 * quietLimit) return null;
 

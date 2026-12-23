@@ -355,6 +355,27 @@ public sealed class PaSettingsStore : IDisposable
         }
     }
 
+    // Read once at startup. Applying a limit must not depend on recalling
+    // the optional slider positions (CAT, digital modes, split).
+    internal Dictionary<string, int> GetBandDriveMaximums()
+    {
+        lock (_sync)
+            return _bandDrive.FindAll()
+                .Where(e => e.DriveMaxPct.HasValue)
+                .ToDictionary(e => e.Band, e => Math.Clamp(e.DriveMaxPct!.Value, 1, 100));
+    }
+
+    internal void SetBandDriveMaximum(string band, int percent)
+    {
+        lock (_sync)
+        {
+            var entry = _bandDrive.FindOne(x => x.Band == band) ?? new PaBandDriveEntry { Band = band };
+            entry.DriveMaxPct = percent == 100 ? null : percent;
+            entry.UpdatedUtc = DateTime.UtcNow;
+            _bandDrive.Upsert(entry);
+        }
+    }
+
     // Persist the Drive slider position in its own collection. pa_bands holds
     // operator PA calibration and OC wiring only; slider recall must never
     // fabricate a calibration row. Clamped to 0..100 to match the slider range
@@ -882,6 +903,7 @@ public sealed class PaBandDriveEntry
     public string Band { get; set; } = string.Empty;
     public int? DrivePct { get; set; }
     public int? TunePct { get; set; }
+    public int? DriveMaxPct { get; set; }
     public DateTime UpdatedUtc { get; set; }
 }
 

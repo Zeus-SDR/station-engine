@@ -5,10 +5,7 @@
 #   Linux   : libwdsp.so     (x86_64, arm64)
 #   Windows : wdsp.dll       (x64, arm64) — untested here, target is CMake-friendly
 #
-# Source is vendored upstream WDSP 2.10 (Warren Pratt) plus a linux_port.c
-# portability shim. Only the PORT macro in comm.h is patched (→ WDSP_EXPORT in
-# wdsp_export.h) so every upstream __declspec(dllexport) resolves to the right
-# platform-specific visibility attribute.
+# TAPR WDSP 2.2.0 plus the integration patches in ZEUS-PATCHES.md.
 #
 # FFTW3 (double precision) is required for WDSP itself.
 # FFTW3f (single precision) is additionally required when WDSP_WITH_NR4=ON
@@ -24,7 +21,7 @@
 
 cmake_minimum_required(VERSION 3.20)
 project(wdsp
-    VERSION 2.10.0
+    VERSION 2.2.0
     DESCRIPTION "WDSP DSP engine, packaged for Zeus"
     LANGUAGES C
 )
@@ -45,22 +42,26 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 # -----------------------------------------------------------------------------
-# Source list (mirrors upstream WDSP 2.11 Makefile SOURCES, minus rnnr.c and
+# TAPR WDSP 2.2.0 and Zeus extensions (except rnnr.c and
 # sbnr.c which are gated below per-flag).
 # -----------------------------------------------------------------------------
 set(WDSP_SOURCES
-    amd.c ammod.c amsq.c analyzer.c anf.c anr.c apfshadow.c bandpass.c
+    amd.c ammod.c amsq.c analyzer.c anf.c anr.c anull.c apfshadow.c bandpass.c
     calcc.c calculus.c cblock.c cfcomp.c cfir.c channel.c cmath.c compress.c
     delay.c dexp.c div.c doublepole.c eer.c emnr.c emph.c eq.c extrapolate.c fcurve.c
-    FDnoiseIQ.c fir.c firmin.c fm_tone.c fmd.c fmmod.c fmsq.c gain.c gaussian.c gen.c
-    icfir.c iir.c impulse_cache.c iobuffs.c iqc.c linux_port.c lmath.c main.c
+    fir.c firmin.c fm_tone.c fmd.c fmmod.c fmsq.c gain.c gaussian.c gen.c
+    icfir.c iir.c impulse_cache.c iobuffs.c iqc.c functions.c lmath.c main.c
     matchedCW.c meter.c meterlog10.c nbp.c nnet.c nnio.c nnr.c nnr_model_0.c nnr_model_1.c
     nnr_model_2.c nnr_model_3.c nnrbypass.c nob.c nobII.c nurbs.c nurbs_fit.c
     nurbs_spline.c osctrl.c patchpanel.c phrot.c ps_memcorr.c ps_scheck.c resample.c
     reshb.c rmatch.c
-    RXA.c sender.c shift.c sip_cursor.c siphon.c slew.c snb.c snoop.c ssql.c syncbuffs.c
+    RXA.c sender.c shift.c sip_cursor.c siphon.c slew.c snb.c snoop.c ssql.c
     TXA.c utilities.c varsamp.c version.c wbfm.c wcpAGC.c wisdom.c zetaHat.c
 )
+
+if(NOT WIN32)
+    list(APPEND WDSP_SOURCES wdsp_platform_posix.c)
+endif()
 
 # NR3 — RNNoise gate.
 if(WDSP_WITH_NR3)
@@ -103,6 +104,7 @@ if(MSVC)
 else()
     target_compile_options(wdsp PRIVATE
         -O3
+        -fno-strict-aliasing
         -pthread
         -Wno-parentheses
         -Wno-unused-result
@@ -375,6 +377,8 @@ endif()
 # -----------------------------------------------------------------------------
 if(WIN32)
     target_link_libraries(wdsp PRIVATE avrt)
+else()
+    target_link_libraries(wdsp PRIVATE m)
 endif()
 
 # -----------------------------------------------------------------------------

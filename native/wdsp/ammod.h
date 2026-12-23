@@ -102,6 +102,14 @@ extern __declspec (dllexport) void SetTXAAMBroadcast (int channel, int run, doub
 extern __declspec (dllexport) void SetTXAAMFilter (int channel, double hpfHz, double lpfHz);
 
 extern __declspec (dllexport) void GetTXAAMModPeaks (int channel, double* posPct, double* negPct);
+extern int getRun_ammod (AMMOD a);
+extern void setRun_ammod (AMMOD a, int run);
+extern void setMode_ammod (AMMOD a, int mode);
+
 #endif
+
+extern int getRun_ammod (AMMOD a);
+extern void setRun_ammod (AMMOD a, int run);
+extern void setMode_ammod (AMMOD a, int mode);
 
 #endif

@@ -42,6 +42,7 @@ mw0lge@grange-lane.co.uk
 #ifndef _impulse_cache_h
 #define _impulse_cache_h
 
+#include "wdsp_platform.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -65,11 +66,11 @@ void ensure_impulse_cache_initialized(void);
 void lock_mp_generation(void);
 void unlock_mp_generation(void);
 
-__declspec (dllexport) int save_impulse_cache(const char* path);
-__declspec (dllexport) int read_impulse_cache(const char* path);
-__declspec (dllexport) void use_impulse_cache(int use);
+PORT int save_impulse_cache(const char* path);
+PORT int read_impulse_cache(const char* path);
+PORT void use_impulse_cache(int use);
 
-__declspec (dllexport) void init_impulse_cache(int use);
-__declspec (dllexport) void destroy_impulse_cache(void);
+PORT void init_impulse_cache(int use);
+PORT void destroy_impulse_cache(void);
 
 #endif

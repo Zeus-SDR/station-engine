@@ -1,10 +1,44 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
+using Zeus.Dsp.Wdsp;
+
 namespace Zeus.Server;
 
 internal sealed record DiversityAutoTrial(int Adc0Db, int Adc1Db, string Outcome,
     double? Gain = null, double? PhaseDeg = null, double? SnrDb = null, double? BetterAntennaDb = null,
     string? Reason = null, int Captures = 0);
+
+internal sealed record DiversityNullCandidate(Complex Weight, double Coherence, double DepthDb)
+{
+    internal static DiversityNullCandidate? Read(WdspAutoNull? learner) =>
+        learner is not null && learner.TryGetWeight(out double gain, out double phase, out double coherence, out double depth)
+            ? new(Complex.FromPolarCoordinates(gain, phase * Math.PI / 180), coherence, depth) : null;
+}
+
+internal sealed record DiversityAutoNullReport(string Status, double? Coherence = null, double? DepthDb = null,
+    string? Mode = null)
+{
+    // Depth estimates describe different frequency ranges. Report the
+    // selected candidate's measurements, never the deeper of the two.
+    internal static DiversityAutoNullReport Describe(string? source, DiversityNullCandidate? wideband,
+        DiversityNullCandidate? passband, bool available)
+    {
+        if (wideband is null && passband is null) return new(available ? "searching" : "unavailable");
+        if (passband is not null && (source == "wdsp-passband" || wideband is null))
+            return new("evaluated", passband.Coherence, passband.DepthDb, "passband");
+        if (wideband is not null && (source == "wdsp" || passband is null))
+            return new("evaluated", wideband.Coherence, wideband.DepthDb, "wideband");
+        return new("evaluated");
+    }
+
+    // Adaptive bands add corrections to the saved broadband weight.
+    // A retained incumbent has no winning scalar candidate.
+    internal DiversityAutoNullReport ForResult(DiversitySnrEstimator.Estimate estimate, DiversitySnrResult result) =>
+        estimate is { NoiseFitSource: "wdsp" or "wdsp-passband", CandidateDb: not null }
+        && result is { Outcome: "applied", ListeningAntenna: null }
+            ? this with { Status = "applied" } : this;
+}
 
 public partial class DspPipelineService
 {
@@ -181,7 +215,7 @@ public partial class DspPipelineService
 
     private async Task<(DiversitySnrResult? Result, DiversityAutoTrial? Report)> ProbeAutoDiversityAsync(
         DiversityMeasurementContext expected, DiversitySnrEstimator.Estimate baseline, long generation,
-        int sampleRate, long low, long high, (long Low, long High) speechBand, long center,
+        int sampleRate, long low, long high, (long Low, long High) speechBand, long center, long shiftHz,
         DiversitySnrCapture baselineCapture, Func<CancellationToken, Task<bool>> enabled, CancellationToken caller)
     {
         bool Stopped() => generation != Interlocked.Read(ref _diversityTrackingGeneration)
@@ -222,6 +256,7 @@ public partial class DspPipelineService
         }
         var original = trial.WirePair;
         DiversityAutoTrial? report = null;
+        DiversityAutoNullReport? trialNull = null;
         try
         {
             lock (_diversityComparisonGate)
@@ -272,6 +307,7 @@ public partial class DspPipelineService
                 var measured = await CaptureDiversityEstimateAsync(DiversitySnrAction.Optimize, sampleRate,
                     low, high, expected, null, null, token, speechBand: speechBand, useAdjacentNoise: true, adaptiveBands: true,
                     preparedCapture: capture, voiceHistory: history, reportVoiceRejection: value => rejection = value,
+                    autoNull: new(shiftHz, value => trialNull = value),
                     reportWeight: score => { if (score.Stage is "held-out" or "noise-reference-held-out") finalist = score; });
                 if (measured.Failure is { } failure)
                 {
@@ -334,7 +370,7 @@ public partial class DspPipelineService
                     return Stopped() ? (stale with { AutoTrial = report }, null) : (null, report);
                 }
                 Volatile.Write(ref _diversityAutoSelection, null);
-                UpdateImpulseFit(expected, generation, voice, sampleRate, pair);
+                UpdateImpulseFit(expected, generation, voice, sampleRate, pair, adaptive: true);
                 Volatile.Write(ref _diversityFitResumeAt, 0);
                 var plan = ActiveBandPlan();
                 double? actual = plan?.CombinedSnrDb ?? voice.HeldOutCandidateDb;
@@ -342,7 +378,7 @@ public partial class DspPipelineService
                 double? second = plan?.HeldOutAntenna2SnrDb ?? MeasuredSolo(voice, 1);
                 double? better = first.HasValue && second.HasValue ? Math.Max(first.Value, second.Value) : first ?? second;
                 report = report with { Outcome = "applied", Reason = null, SnrDb = actual, BetterAntennaDb = better };
-                return (new("applied", "Auto Diversity verified a better voice mix with new ADC attenuation.",
+                var result = new DiversitySnrResult("applied", "Auto Diversity verified a better voice mix with new ADC attenuation.",
                     _radio.Snapshot(), first, second, actual, incumbentSnr, actual,
                     actual - incumbentSnr, PreviousGain: expected.Config.Gain, PreviousPhaseDeg: expected.Config.PhaseDeg,
                     PreviousAdc0AttenuationDb: original.Adc0, PreviousAdc1AttenuationDb: original.Adc1,
@@ -350,7 +386,8 @@ public partial class DspPipelineService
                     VoiceNoiseReductionDb: actual - better,
                     VoicePower: plan is null ? voice.VoicePower?.Describe(expected.Config.ReferenceRx, voice.Gain, voice.PhaseDeg) : null,
                     NoiseSample: DiversityNoiseSample.From(voice, center), AdaptiveBands: plan?.Bands.Length,
-                    AutoTrial: report), null);
+                    AutoTrial: report);
+                return (result with { AutoNull = trialNull?.ForResult(voice, result) }, null);
             }
         }
         catch (OperationCanceledException) when (lease.IsCancellationRequested && !caller.IsCancellationRequested)

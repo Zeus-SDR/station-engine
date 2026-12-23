@@ -41,14 +41,14 @@ typedef struct _nurbs
 	double* Ys;
 	double* Uout;
 	int fpts;
-	double* Xf; 
+	double* Xf;
 	double* Yf;
 	int max_cp;
 	int max_p;
 	int max_upts;
 	int max_fpts;
 	int max_knots;
-} nurbs, *NURBS;
+} nurbs, * NURBS;
 
 extern NURBS create_nurbs(int n, int p, int r, int umethod, int upts,
 	int max_cp, int max_deg, int max_upts, int max_fpts);
@@ -58,6 +58,11 @@ extern void destroy_nurbs (NURBS a);
 extern void BuildSpline (int n, int p, int r, int umethod, double* U, double* CP, double* W,
 	int upts, double* Xs, double* Ys, double* Uout, int fpts, double* Xf, double* Yf);
 
+extern void BuildSplineGrid (int n, int p, int r, int umethod, double* U, double* CP, double* W,
+	int upts, double* Xs, double* Ys, double* Uout, int fpts, double x0, double dx, double* Xf, double* Yf);
+
 extern int checkSplineInputs (int ncp, int p, int r, int umethod, double* W);
+
+extern int checkSplineWeights (int n, double* W);
 
 #endif

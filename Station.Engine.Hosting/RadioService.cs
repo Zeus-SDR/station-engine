@@ -205,6 +205,9 @@ public sealed partial class RadioService : IDisposable
     // edge is crossed or a PA setting is edited, we recompute without needing
     // to wait for the next SetDrive call.
     private int _drivePct;
+    // Guarded by _sync. The station limit lives in radio state, while these
+    // limits share the persisted per-band slider rows.
+    private readonly Dictionary<string, int> _bandDriveMaximums;
     // Engine-owned, non-persisted cap for a keyed product-plugin injection
     // lease. -1 means inactive. The operator's DrivePct remains untouched, so
     // lease loss, engine restart, or process death cannot persist the temporary
@@ -604,6 +607,7 @@ public sealed partial class RadioService : IDisposable
         _dspSettingsStore = dspSettingsStore;
         _nr3ModelStore = nr3ModelStore;
         _paStore = paStore;
+        _bandDriveMaximums = paStore.GetBandDriveMaximums();
         _antennaStore = antennaStore;
         _rfFilterStore = rfFilterStore;
         _preferredRadioStore = preferredRadioStore;
@@ -999,6 +1003,7 @@ public sealed partial class RadioService : IDisposable
             // become the only path that puts these into the broadcast.
             DrivePct: Volatile.Read(ref _drivePct),
             DriveMaxPct: startupDriveMaxPct,
+            GlobalDriveMaxPct: startupDriveMaxPct,
             TunePct: Volatile.Read(ref _tunePct),
             TxMoxPreKeyDelayMs: Volatile.Read(ref _txMoxPreKeyDelayMs),
             TxMoxTailDelayMs: Volatile.Read(ref _txMoxTailDelayMs),
@@ -1137,6 +1142,10 @@ public sealed partial class RadioService : IDisposable
             _extraReceivers[i].AutoAgcEnabled = _dspSettingsStore.GetReceiverAutoAgc(ReceiverDspProfile(i)) ?? _state.AutoAgcEnabled;
             _extraReceivers[i].Nr = LoadReceiverNr(i, persistedNr);
         }
+
+        _state = WithDriveMaximum(_state);
+        _drivePct = _state.DrivePct;
+        _tunePct = _state.TunePct;
 
         // Persist the fold immediately. A crash before the next natural flush
         // would otherwise re-run it on the following start; the fold is applied
@@ -2378,9 +2387,9 @@ public sealed partial class RadioService : IDisposable
             SetVfo(current.VfoHz, fromExternal: true);
             return;
         }
+        Mutate(s => s);
         PushPrimaryRadioFrequency(current.RadioLoHz);
         RecomputePaAndPush();
-        Mutate(s => s);
     }
 
     private void OnActiveTransverterSelectionChanged(string radioKey, bool enabled)
@@ -2397,9 +2406,9 @@ public sealed partial class RadioService : IDisposable
             SetVfo(current.VfoHz, fromExternal: true);
             return;
         }
+        Mutate(s => s);
         PushPrimaryRadioFrequency(current.RadioLoHz);
         RecomputePaAndPush();
-        Mutate(s => s);
     }
 
     private void RevalidateTransverterChange(StateDto state)
@@ -6883,17 +6892,61 @@ public sealed partial class RadioService : IDisposable
     //   - Connected (push current snapshot to fresh client)
     private void RecomputePaAndPush() => RecomputePaAndPushCore(safetyInhibit: false);
 
+    internal int BandDriveMaximum(string band)
+    {
+        lock (_sync) return _bandDriveMaximums.GetValueOrDefault(band, 100);
+    }
+
+    // Project the limit after split, receiver selection and repeater shift
+    // have resolved, even on paths that intentionally skip slider recall.
+    private StateDto WithDriveMaximum(StateDto state)
+    {
+        string? band = RuntimeBandKey(TxCarrierHz(state));
+        int bandMax = band is null ? 100 : band == state.DriveMaxBand
+            ? state.BandDriveMaxPct : _bandDriveMaximums.GetValueOrDefault(band, 100);
+        int maximum = Math.Min(state.GlobalDriveMaxPct, bandMax);
+        // CWX uses the unshifted carrier. A shared DRV/TUN control must
+        // respect both limits when XIT straddles a band edge.
+        if (state.XitEnabled && state.XitHz != 0 &&
+            RuntimeBandKey(RadioFrequencyResolver.TxFrequencyHz(state)) is { } dialBand && dialBand != band)
+            maximum = Math.Min(maximum, _bandDriveMaximums.GetValueOrDefault(dialBand, 100));
+        if (band == state.DriveMaxBand && maximum == state.DriveMaxPct &&
+            state.DrivePct <= maximum && state.TunePct <= maximum)
+            return state;
+        return state with
+        {
+            DriveMaxBand = band,
+            BandDriveMaxPct = bandMax,
+            DriveMaxPct = maximum,
+            DrivePct = Math.Min(state.DrivePct, maximum),
+            TunePct = Math.Min(state.TunePct, maximum),
+        };
+    }
+
+    public StateDto SetBandDriveMaximum(string band, int percent)
+    {
+        int maximum = Math.Clamp(percent, 1, 100);
+        Mutate(s =>
+        {
+            ThrowIfPaCalibrationInvariantMutation("Drive maximum");
+            if (string.IsNullOrEmpty(band) || s.DriveMaxBand != band)
+                throw new InvalidOperationException("The transmit band changed. Check the active band and try again.");
+            return s with { BandDriveMaxPct = maximum };
+        }, out _, persistAccepted: _ => _bandDriveMaximums[band] = maximum);
+        // A lower ceiling has already reached the radio. Persist the latest
+        // accepted edit even if another client changed it during broadcast.
+        lock (_sync) _paStore.SetBandDriveMaximum(band, _bandDriveMaximums[band]);
+        FlushState();
+        return Snapshot();
+    }
+
     public StateDto SetDriveMaximum(int percent)
     {
         int maximum = Math.Clamp(percent, 1, 100);
         Mutate(s =>
         {
             ThrowIfPaCalibrationInvariantMutation("Drive maximum");
-            int drive = Math.Min(s.DrivePct, maximum);
-            int tune = Math.Min(s.TunePct, maximum);
-            Interlocked.Exchange(ref _drivePct, drive);
-            Interlocked.Exchange(ref _tunePct, tune);
-            return s with { DrivePct = drive, DriveMaxPct = maximum, TunePct = tune };
+            return s with { GlobalDriveMaxPct = maximum };
         });
         lock (_productPluginDriveCapGate)
         {
@@ -6901,10 +6954,9 @@ public sealed partial class RadioService : IDisposable
             if (productCap > maximum)
                 Interlocked.Exchange(ref _productPluginDriveCapPct, maximum);
         }
-        // Reduce live RF before touching storage, then persist this infrequent
+        // Mutate reduces live RF before touching storage. Persist this infrequent
         // hardware-protection setting before acknowledging the change so an
         // abrupt exit cannot restore an older, higher ceiling on next launch.
-        RecomputePaAndPush();
         FlushState();
         return Snapshot();
     }
@@ -8207,6 +8259,7 @@ public sealed partial class RadioService : IDisposable
     {
         StateDto? next;
         bool arsChanged = false;
+        bool driveMaximumLowered;
         try
         {
             lock (_sync)
@@ -8269,6 +8322,7 @@ public sealed partial class RadioService : IDisposable
                 // Automatic Repeater Shift runs before the TX safety hook so a
                 // keyed-while-tuning shift is validated on the shifted carrier.
                 next = ApplyAutoRepeaterShiftLocked(next, out arsChanged);
+                next = WithDriveMaximum(next);
                 TransmitSafetyStateChanging?.Invoke(_state, next);
                 if (recalledDiversity is not null && _p2Client is not null
                     && recalledDiversity.Enabled != (_state.Diversity?.Enabled ?? false))
@@ -8282,6 +8336,12 @@ public sealed partial class RadioService : IDisposable
                     next = RecallDiversityAttenuationNoLock(next, diversityBand);
                 bool ritXitChanged = RitXitMemory(_state) != RitXitMemory(next);
                 if (SignalContextChanged(_state, next)) _signalContextGeneration++;
+                driveMaximumLowered = next.DriveMaxPct < _state.DriveMaxPct;
+                if (driveMaximumLowered)
+                {
+                    Volatile.Write(ref _drivePct, next.DrivePct);
+                    Volatile.Write(ref _tunePct, next.TunePct);
+                }
                 _state = next;
                 _diversityBandKey = diversityBand;
                 _diversityProbeHz = probeHz;
@@ -8321,6 +8381,7 @@ public sealed partial class RadioService : IDisposable
         }
         applied = true;
         _stateDirty = true;
+        if (driveMaximumLowered) RecomputePaAndPush();
         // Persist only when ARS actually changed the shift — never per tune tick.
         if (arsChanged) PersistLiveFmConfig();
         PushHardwareCwTxFrequency(includeProtocol2: false);
@@ -8596,7 +8657,7 @@ public sealed partial class RadioService : IDisposable
                 FmTxFilterLoAbs = fmTx.LoAbs,   FmTxFilterHiAbs = fmTx.HiAbs,
                 CwTxFilterLoAbs = cwTx.LoAbs,   CwTxFilterHiAbs = cwTx.HiAbs,
                 DrivePct = snap.DrivePct,
-                DriveMaxPct = snap.DriveMaxPct,
+                DriveMaxPct = snap.GlobalDriveMaxPct,
                 TunePct = snap.TunePct,
                 TxMoxPreKeyDelayMs = snap.TxMoxPreKeyDelayMs,
                 TxMoxTailDelayMs = snap.TxMoxTailDelayMs,

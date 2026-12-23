@@ -376,17 +376,38 @@ void getModPeaks_ammod (AMMOD a, double* pos_pct, double* neg_pct) {
 *                                                   *
 ********************************************************************************************************/
 
+int getRun_ammod (AMMOD a)
+{
+	return a->run;
+}
+
+void setRun_ammod (AMMOD a, int run)
+{
+	a->run = run;
+}
+
+void setMode_ammod (AMMOD a, int mode)
+{
+	a->mode = mode;
+}
+
 #if !defined(WDSP_AMMOD_CORE_TEST)
 PORT void
-SetTXAAMCarrierLevel (int channel, double c_level) {
-  EnterCriticalSection (&ch[channel].csDSP);
-  txa[channel].ammod.p->c_level = c_level;
-  txa[channel].ammod.p->a_level = 1.0 - c_level;
-  LeaveCriticalSection (&ch[channel].csDSP);
+SetTXAAMCarrierLevel (int channel, double c_level)
+{
+	if (!unit_open (channel, 1)) return;
+	if (!is_finite (c_level)) return;
+	if (c_level < 0.0) c_level = 0.0;
+	if (c_level > 1.0) c_level = 1.0;
+	EnterCriticalSection (&ch[channel].csDSP);
+	txa[channel].ammod.p->c_level = c_level;
+	txa[channel].ammod.p->a_level = 1.0 - c_level;
+	LeaveCriticalSection (&ch[channel].csDSP);
 }
 
 PORT void
 SetTXAAMBroadcast (int channel, int run, double posLimit, double negLimit, int preemph, int invert) {
+  if (!unit_open (channel, 1)) return;
   EnterCriticalSection (&ch[channel].csDSP);
   setBroadcast_ammod (txa[channel].ammod.p, run, posLimit, negLimit, preemph, invert);
   LeaveCriticalSection (&ch[channel].csDSP);
@@ -394,6 +415,7 @@ SetTXAAMBroadcast (int channel, int run, double posLimit, double negLimit, int p
 
 PORT void
 SetTXAAMFilter (int channel, double hpfHz, double lpfHz) {
+  if (!unit_open (channel, 1)) return;
   EnterCriticalSection (&ch[channel].csDSP);
   setFilter_ammod (txa[channel].ammod.p, hpfHz, lpfHz);
   LeaveCriticalSection (&ch[channel].csDSP);

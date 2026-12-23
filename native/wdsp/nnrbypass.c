@@ -24,7 +24,13 @@ warren@pratt.one
 
 */
 
-#include "comm.h"
+#include "wdsp_align.h"
+#include <string.h>
+#include "wdsp_platform.h"
+typedef double complex[2];
+#include WDSP_FFTW3_H
+#include "fir.h"
+#include "firmin.h"
 
 typedef struct _nnrbypass
 {
@@ -143,8 +149,6 @@ void setRun_nnrbypass (NNRBYPASS b, int run, double f_low, double f_high)
 		setImpulse_fircore (b->p, impulse, 1);
 		_aligned_free (impulse);
 	}
-	// The fircore still holds whatever it was filtering when it last ran -
-	//    possibly long ago - so clear it rather than play that out.
 	if (run && !was) flush_nnrbypass (b);
 	b->run = run;
 }
@@ -154,8 +158,6 @@ int getRun_nnrbypass (NNRBYPASS b)
 	return b->run;
 }
 
-// Width of the bypass passband, Hz.  When the bypass runs this is what the
-//    AGC integrates over - see the threshold functions in wcpAGC.c.
 double getBandwidth_nnrbypass (NNRBYPASS b)
 {
 	return b->f_high - b->f_low;
